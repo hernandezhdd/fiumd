@@ -1,7 +1,9 @@
 """Minimal FiuMD example: chignolin and Trp-cage advanced in one batch.
 
 Classical priors + one shared TorchMD-Net correction, Velocity Verlet with a
-Langevin thermostat, a different temperature per protein.
+Langevin thermostat, a different temperature per protein. Each protein is an
+isolated molecule in implicit solvent, so the systems are non-periodic
+(box=None).
 
 Needs the inputs of paper/datos (see paper/datos/README.md):
 
@@ -29,8 +31,8 @@ PARAM_TERMS = ["Bonds", "RepulsionCG", "Dihedrals"]
 EMBEDDINGS = {"CAA": 1, "CAG": 2, "CAF": 3, "CAY": 4, "CAD": 5, "CAE": 6, "CAW": 7, "CAP": 8, "CAN": 9, "CAQ": 10,
               "CAH": 11, "CAS": 12, "CAT": 13, "CAV": 14, "CAM": 15, "CAR": 19, "CAK": 20, "CAL": 21, "CAI": 22}
 
-# protein -> (box side in A, target temperature in K)
-PROTEINS = {"cln": (30.0, 300.0), "trp": (40.0, 350.0)}
+# protein -> target temperature in K
+PROTEINS = {"cln": 300.0, "trp": 350.0}
 
 
 def main():
@@ -44,14 +46,14 @@ def main():
     torch.manual_seed(0)
 
     systems, molecules, temps = [], [], []
-    for key, (side, temp) in PROTEINS.items():
+    for key, temp in PROTEINS.items():
         mol = Molecule(f"{args.datos}/{key}/{key}.psf")
         mol.read(f"{args.datos}/{key}/{key}_kcenters_32clusters_coords.xtc")
         mol.dropFrames(keep=0)  # first of the 32 starting structures
         ff = ForceField.create(mol, f"{args.datos}/{key}/{key}_prior_force_field.yaml")
         params = Parameters(ff, mol, PARAM_TERMS, precision=dtype, device=device)
-        box = torch.full((3,), side, dtype=dtype, device=device)
-        systems.append(System(molecule=mol, force_terms=FORCE_TERMS, params=params, box=box))
+        # Isolated protein: no periodic box (pass a (3,) tensor of box sides for a periodic system)
+        systems.append(System(molecule=mol, force_terms=FORCE_TERMS, params=params, box=None))
         molecules.append(mol)
         temps.append(temp)
 

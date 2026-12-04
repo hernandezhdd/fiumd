@@ -30,8 +30,9 @@ reference comparisons in `paper/`.
 ## Usage
 
 To advance two proteins in one batch, prepare one `(molecule, parameters, box)`
-triple per system: a MoleculeKit `Molecule`, its FiuMD `Parameters` and a tensor
-of three box lengths in Å. Then concatenate positions and velocities in the
+triple per system: a MoleculeKit `Molecule`, its FiuMD `Parameters` and either a
+tensor of three box lengths in Å (periodic) or `None` (non-periodic, e.g. an
+isolated protein). Then concatenate positions and velocities in the
 same system and bead order and build an `Ensemble`. The paper gives a complete
 example. `paper/benchmark/heterogeneous_ensemble.py` builds mixed batches of
 four proteins from the command line.

@@ -217,9 +217,10 @@ class Ensemble(nn.Module):
         if no_cutoff:
             warnings.warn(
                 f"Periodic systems {no_cutoff} have RepulsionCGForce without a cutoff: each "
-                f"pair only interacts through its nearest periodic image, and the energy jumps "
-                f"when a pair distance crosses half the box. Set a cutoff <= min(box)/2, or use "
-                f"box=None for an isolated molecule.",
+                f"pair only interacts through its nearest periodic image (a cube-shaped "
+                f"truncation), and the pair force reverses direction when the distance crosses "
+                f"half the box. Set a cutoff <= min(box)/2, or use box=None for an isolated "
+                f"molecule.",
                 stacklevel=3,
             )
 

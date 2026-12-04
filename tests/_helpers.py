@@ -54,7 +54,7 @@ def chain(n, seed):
 def molecule_from_bonds(bonds, types):
     """Molecule with the given bond graph (any topology: branches, rings, several
     molecules); angles and dihedrals are derived from the bonds."""
-    from moleculekit.util import guessAnglesAndDihedrals
+    from moleculekit.util import calculateAnglesAndDihedrals
 
     n = len(types)
     mol = Molecule().empty(n)
@@ -62,7 +62,8 @@ def molecule_from_bonds(bonds, types):
     mol.masses = np.full(n, 12.0, dtype=np.float32)
     mol.charge[:] = 0.0
     mol.bonds = np.asarray(bonds, dtype=np.uint32).reshape(-1, 2)
-    mol.angles, mol.dihedrals = guessAnglesAndDihedrals(mol.bonds)
+    if len(mol.bonds):
+        mol.angles, mol.dihedrals = calculateAnglesAndDihedrals(mol.bonds)
     return mol
 
 
