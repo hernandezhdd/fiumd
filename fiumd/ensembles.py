@@ -262,6 +262,8 @@ class Ensemble(nn.Module):
             s.exclusion_pairs() if h else torch.empty((0, 2), dtype=torch.long)
             for s, h in zip(self.systems, has_rep)
         ]
+        for k, (s, excl) in enumerate(zip(self.systems, local_exclusions)):
+            _check_local_pairs(excl, s.natoms, f"System {k} ({s!r}) exclusion pairs")
         global_exclusions, _ = local_to_global_idxs(local_exclusions, self.natoms_per_system, device=device)
         if global_exclusions.shape[0] > 0:
             excluded_pairs = match_pair_indices(self.global_pair_idx, global_exclusions, self.total_atoms)
@@ -602,26 +604,84 @@ def calc_dists(atom_pos, box, pair_idx=None):
     return dist, direction_unitvec, delta
 
 
+def _check_local_pairs(pairs: torch.Tensor, natoms: int, what: str):
+    """
+    Raise a ValueError if local atom pairs of one system are invalid: atom index
+    outside [0, natoms) (e.g. a bond to an atom that is not in the system) or an
+    atom paired with itself.
+    """
+    if pairs.numel() == 0:
+        return
+    bad = (pairs < 0).any(dim=1) | (pairs >= natoms).any(dim=1) | (pairs[:, 0] == pairs[:, 1])
+    if bool(bad.any()):
+        shown = ", ".join(f"({int(i)}, {int(j)})" for i, j in pairs[bad][:10].tolist())
+        raise ValueError(
+            f"{what}: {int(bad.sum())} invalid pairs for {natoms} atoms (index out of range "
+            f"or atom paired with itself): {shown}. Check the molecule's bonds."
+        )
+
+
 def match_pair_indices(unique_pairs: torch.Tensor,
                        target_pairs: torch.Tensor,
                        max_atom: int):
     """
-    unique_pairs: (n_unique, 2)
-    target_pairs: (n_target, 2)
-    Returns: index_map of shape (n_target,)
+    Find the row of `unique_pairs` that holds each pair of `target_pairs`.
+    Pairs are unordered: (i, j) matches (j, i).
+
+    Parameters
+    ----------
+    unique_pairs : torch.Tensor, shape (n_unique, 2)
+        Pair list without duplicates (e.g. Ensemble.global_pair_idx).
+    target_pairs : torch.Tensor, shape (n_target, 2)
+        Pairs to look up.
+    max_atom : int
+        Number of atoms; all atom indices must be in [0, max_atom).
+
+    Returns
+    -------
+    index_map : torch.Tensor, shape (n_target,)
+        unique_pairs[index_map[k]] is the pair target_pairs[k].
+
+    Raises
+    ------
+    ValueError
+        If an atom index is out of range or a target pair is not in unique_pairs.
     """
+    max_atom = int(max_atom)
+    for name, pairs in (("unique_pairs", unique_pairs), ("target_pairs", target_pairs)):
+        if pairs.numel() and (int(pairs.min()) < 0 or int(pairs.max()) >= max_atom):
+            raise ValueError(
+                f"match_pair_indices: {name} has atom indices outside [0, {max_atom})."
+            )
+    if target_pairs.shape[0] == 0:
+        return torch.empty((0,), dtype=torch.long, device=unique_pairs.device)
+
     # Make sure both are sorted so (i,j) == (j,i)
     unique_pairs = torch.sort(unique_pairs, dim=-1).values
     target_pairs = torch.sort(target_pairs, dim=-1).values
 
-    # Compute hashes
+    # Compute hashes (unique for indices in [0, max_atom))
     unique_hashes = unique_pairs[:, 0] * max_atom + unique_pairs[:, 1]
     target_hashes = target_pairs[:, 0] * max_atom + target_pairs[:, 1]
     # Sort unique hashes
     sorted_hashes, sorted_indices = torch.sort(unique_hashes)
-    
-    # Map target to sorted unique hashes
+
+    # Map target to sorted unique hashes. searchsorted returns the insertion
+    # point, which is a valid match only if the hash there is the target's.
     index_in_sorted = torch.searchsorted(sorted_hashes, target_hashes)
+    if sorted_hashes.shape[0] == 0:
+        found = torch.zeros_like(target_hashes, dtype=torch.bool)
+    else:
+        index_in_sorted.clamp_(max=sorted_hashes.shape[0] - 1)
+        found = sorted_hashes[index_in_sorted] == target_hashes
+    if not bool(found.all()):
+        missing = target_pairs[~found]
+        shown = ", ".join(f"({int(i)}, {int(j)})" for i, j in missing[:10].tolist())
+        more = f" and {missing.shape[0] - 10} more" if missing.shape[0] > 10 else ""
+        raise ValueError(
+            f"match_pair_indices: {missing.shape[0]} of {target_pairs.shape[0]} pairs are "
+            f"not in the pair list: {shown}{more}."
+        )
 
     # Use sorted_indices to get original positions
     index_map = sorted_indices[index_in_sorted]
