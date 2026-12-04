@@ -172,7 +172,11 @@ class Ensemble(nn.Module):
     def _build_global_pairs_and_maps(self):
         device = self.device
 
-        self._force_terms_set = set()
+        # Force terms may differ between systems: each system only gets the terms
+        # listed in its own `force_terms`. Kept as an ordered list (first-seen order)
+        # instead of a set so the force modules are built and summed in a
+        # deterministic order, independent of PYTHONHASHSEED.
+        self._force_terms = []
         self.term_to_pair_by_force = {}
         self.global_atom_idx_by_force = {}
         self.term_to_system_by_force = {}
@@ -180,9 +184,9 @@ class Ensemble(nn.Module):
         self._param_names_by_force = {}
 
         for s in self.systems:
-            self._force_terms_set.update(s.params_by_force.keys())
             for force_name, params in s.params_by_force.items():
                 if force_name not in self._param_names_by_force:
+                    self._force_terms.append(force_name)
                     self._param_names_by_force[force_name] = params.keys()
 
         # Build all (i < j) intra-system pairs
@@ -197,18 +201,24 @@ class Ensemble(nn.Module):
         self.global_pair_idx, self.pair_to_system = local_to_global_idxs(
             all_pairs_by_system, self.natoms_per_system, device=device
         )
-        all_pairs_set = set( torch.arange(self.global_pair_idx.shape[0]).tolist() )
-
-        for force_name in self._force_terms_set:
+        for force_name in self._force_terms:
             if force_name == "RepulsionCGForce":
                 continue
 
-            local_maps = {s: s.params_by_force[force_name]['map'] for s in self.systems}
-            local_idxs = [
-                s.params_by_force[force_name]['idx'][local_maps[s][:, 0]]
-                for s in self.systems
-            ]
-            local_param_idxs = [local_maps[s][:, 1] for s in self.systems]
+            # Systems without this force contribute zero terms (empty tensors), so
+            # list positions still match system indices in local_to_global_idxs.
+            ref = next(s.params_by_force[force_name] for s in self.systems
+                       if force_name in s.params_by_force)
+            n_body = ref['idx'].shape[1]
+            local_idxs, local_param_idxs = [], []
+            for s in self.systems:
+                if force_name in s.params_by_force:
+                    local_map = s.params_by_force[force_name]['map']
+                    local_idxs.append(s.params_by_force[force_name]['idx'][local_map[:, 0]])
+                    local_param_idxs.append(local_map[:, 1])
+                else:
+                    local_idxs.append(torch.empty((0, n_body), dtype=torch.long))
+                    local_param_idxs.append(torch.empty((0,), dtype=torch.long))
 
             global_atom_idx, term_to_system = local_to_global_idxs(
                 local_idxs, self.natoms_per_system, device=device
@@ -224,7 +234,9 @@ class Ensemble(nn.Module):
                 ], dim=1)  # shape (n_dihedrals, 3)
 
                 nparams_per_system = torch.tensor(
-                    [s.params_by_force[force_name]['params'].shape[0] for s in self.systems],
+                    [s.params_by_force[force_name]['params'].shape[0]
+                     if force_name in s.params_by_force else 0
+                     for s in self.systems],
                     device=self.device,
                     dtype=torch.long,
                 )
@@ -251,10 +263,28 @@ class Ensemble(nn.Module):
 
 
 
-        # RepulsionCGForce = all nonbonded intra-system pairs
-        bond_pairs_set = set( self.term_to_pair_by_force["BondForce"].tolist() )
-        repulsion_pairs_set = all_pairs_set - bond_pairs_set
-        repulsion_pair_idx = torch.tensor(sorted(list(repulsion_pairs_set)), dtype=torch.long, device=device)
+        if "RepulsionCGForce" not in self._force_terms:
+            return
+
+        # RepulsionCGForce = all intra-system pairs minus each system's exclusions,
+        # only for the systems that have RepulsionCGForce. Exclusions come from
+        # System.exclusion_pairs() (topology based, independent of BondForce).
+        has_rep = ["RepulsionCGForce" in s.params_by_force for s in self.systems]
+        rep_systems = torch.tensor(
+            [k for k, h in enumerate(has_rep) if h], dtype=torch.long, device=device,
+        )
+        repulsion_mask = torch.isin(self.pair_to_system, rep_systems)
+
+        local_exclusions = [
+            s.exclusion_pairs() if h else torch.empty((0, 2), dtype=torch.long)
+            for s, h in zip(self.systems, has_rep)
+        ]
+        global_exclusions, _ = local_to_global_idxs(local_exclusions, self.natoms_per_system, device=device)
+        if global_exclusions.shape[0] > 0:
+            excluded_pairs = match_pair_indices(self.global_pair_idx, global_exclusions, self.total_atoms)
+            repulsion_mask[excluded_pairs] = False
+
+        repulsion_pair_idx = torch.nonzero(repulsion_mask, as_tuple=True)[0]
 
         self.term_to_pair_by_force["RepulsionCGForce"] = repulsion_pair_idx
         self.global_atom_idx_by_force["RepulsionCGForce"] = self.global_pair_idx[repulsion_pair_idx]
@@ -264,8 +294,12 @@ class Ensemble(nn.Module):
     def _build_force_terms(self):
         force_modules_list = []
 
-        for force_name in self._force_terms_set:
+        for force_name in self._force_terms:
             force_cls = fiumd.forces.Force.registry[force_name]
+            # Only the systems that have this force contribute terms/parameters.
+            # They are kept in ensemble order, which matches the order of the
+            # terms built in _build_global_pairs_and_maps.
+            force_systems = [s for s in self.systems if force_name in s.params_by_force]
 
             kwarg_params = {}
             for key in self._param_names_by_force[force_name]:
@@ -280,7 +314,7 @@ class Ensemble(nn.Module):
                     )
                 elif key == "cutoff":
                     sys_cutoffs = [
-                        s.params_by_force[force_name].get("cutoff", getattr(s, "cutoff", None))
+                        s.params_by_force.get(force_name, {}).get("cutoff", getattr(s, "cutoff", None))
                         for s in self.systems
                     ]
                     if any(c is not None for c in sys_cutoffs):
@@ -297,12 +331,12 @@ class Ensemble(nn.Module):
                         s.params_by_force[force_name]["params"][
                             s.params_by_force[force_name]["map"][:, 1]
                         ]
-                        for s in self.systems
+                        for s in force_systems
                     ]
                     cat_tensor = torch.cat(key_list, dim=0)
                     kwarg_params[key] = cat_tensor.to(device=self.device, dtype=self.dtype)
                 else:
-                    key_list = [s.params_by_force[force_name][key] for s in self.systems]
+                    key_list = [s.params_by_force[force_name][key] for s in force_systems]
                     cat_tensor = torch.cat(key_list, dim=0)
                     if cat_tensor.is_floating_point():
                         kwarg_params[key] = cat_tensor.to(device=self.device, dtype=self.dtype)

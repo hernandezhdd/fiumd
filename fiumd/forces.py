@@ -41,6 +41,42 @@ class Force(nn.Module):
         """
         raise NotImplementedError("Subclasses must implement compute()")
 
+def _require_params(system, force_name, params, param_term, topology_attr=None):
+    """
+    Raise a clear error when `force_name` is in a system's force_terms but the
+    system's Parameters has nothing for it (Parameters stores None in that case).
+
+    Parameters
+    ----------
+    system : fiumd.systems.System
+    force_name : str
+        Name of the Force subclass, e.g. "BondForce".
+    params : dict or None
+        What the force would use, e.g. system.params.bond_params.
+    param_term : str
+        Term that must be passed to fiumd.parameters.Parameters, e.g. "Bonds".
+    topology_attr : str or None
+        Molecule attribute holding the topology terms, e.g. "bonds". If the
+        molecule has none, the error says so instead of blaming Parameters.
+    """
+    if params is not None:
+        return params
+
+    mol = getattr(system, "molecule", None)
+    if topology_attr is not None and mol is not None \
+            and len(getattr(mol, topology_attr, [])) == 0:
+        reason = (f"its molecule has no {topology_attr}, so there are no {force_name} "
+                  f"terms to compute")
+    else:
+        reason = (f"its Parameters has no parameters for this term (was Parameters "
+                  f"built with {param_term!r} in `terms`?)")
+    raise ValueError(
+        f"{system!r} lists {force_name!r} in force_terms, but {reason}. "
+        f"Remove {force_name!r} from this system's force_terms (systems in an "
+        f"ensemble can have different force terms) or fix its molecule/Parameters."
+    )
+
+
 class BondForce(Force):
     def __init__(self,
                  term_to_pair: torch.Tensor,
@@ -94,9 +130,8 @@ class BondForce(Force):
         -------
         kwarg_params : dict[str, torch.Tensor]
         """
-        kwarg_params = system.params.bond_params
-
-        return kwarg_params
+        return _require_params(system, cls.__name__, system.params.bond_params,
+                               param_term="Bonds", topology_attr="bonds")
 
     def forward(self, ensemble, inplace=True):
         """
@@ -267,11 +302,9 @@ class RepulsionCGForce(Force):
         -------
         nonbonded_params : dict[str, torch.Tensor]
         """
-        kwarg_params = (
-            dict(system.params.nonbonded_params)
-            if system.params.nonbonded_params is not None
-            else {}
-        )
+        kwarg_params = dict(_require_params(system, cls.__name__,
+                                            system.params.nonbonded_params,
+                                            param_term="RepulsionCG"))
 
         _, kwarg_params['B'] = system.params.get_AB()
         kwarg_params['cutoff'] = getattr(system, 'cutoff', None)
@@ -483,7 +516,8 @@ class DihedralForce(Force):
 
     @classmethod
     def build_params(cls, system):
-        return system.params.dihedral_params
+        return _require_params(system, cls.__name__, system.params.dihedral_params,
+                               param_term="Dihedrals", topology_attr="dihedrals")
 
     def forward(self, ensemble, inplace=True):
         with torch.inference_mode():

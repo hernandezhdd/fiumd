@@ -70,7 +70,51 @@ class System(nn.Module):
             params_by_force[force_name] = params
 
         return params_by_force
-    
+
+    def topology_bonds(self) -> torch.Tensor:
+        """
+        Bonds of the molecular graph, as local atom indices.
+
+        Taken from `molecule.bonds` (falls back to `params.bond_params["idx"]` if
+        there is no molecule). This is the topology only: it does not depend on
+        whether the system has BondForce in its force_terms.
+
+        Returns
+        -------
+        torch.Tensor, shape (nbonds, 2), dtype long
+            Unique pairs with i < j. Empty (0, 2) if the system has no bonds.
+        """
+        bonds = None
+        if self.molecule is not None and getattr(self.molecule, "bonds", None) is not None:
+            bonds = torch.as_tensor(np.asarray(self.molecule.bonds, dtype=np.int64))
+        elif getattr(self.params, "bond_params", None) is not None:
+            bonds = self.params.bond_params["idx"].detach().cpu().long()
+
+        if bonds is None or bonds.numel() == 0:
+            return torch.empty((0, 2), dtype=torch.long)
+        return torch.unique(torch.sort(bonds.reshape(-1, 2), dim=1).values, dim=0)
+
+    def exclusion_pairs(self) -> torch.Tensor:
+        """
+        Atom pairs excluded from pairwise nonbonded forces (e.g. RepulsionCGForce),
+        as local atom indices.
+
+        Currently the 1-2 pairs: atoms directly bonded in the topology
+        (see `topology_bonds`).
+
+        TODO (configurable exclusions): this is the single place that decides the
+        exclusions; the Ensemble only consumes its output. To support 1-2-3,
+        1-2-3-4, ... exclusions, add an option to System (e.g. the maximum bond
+        separation to exclude, 1 = 1-2, 2 = up to 1-3, 3 = up to 1-4) and build the
+        pairs here from the graph given by `topology_bonds()`.
+
+        Returns
+        -------
+        torch.Tensor, shape (nexcl, 2), dtype long
+            Unique pairs with i < j.
+        """
+        return self.topology_bonds()
+
 
     def attrs_info(self):
         fiumd.utils.attrs_info(self)
