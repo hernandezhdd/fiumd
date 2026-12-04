@@ -67,8 +67,9 @@ def molecule_from_bonds(bonds, types):
 
 
 def system_from_molecule(mol, force_terms, param_terms=ALL_PARAM_TERMS, side=60.0, cutoff=None):
+    """side=None gives a non-periodic system."""
     params = Parameters(FakeFF(), mol, param_terms, precision=DTYPE)
-    box = torch.full((3,), side, dtype=DTYPE)
+    box = None if side is None else torch.full((3,), side, dtype=DTYPE)
     return System(molecule=mol, force_terms=force_terms, params=params, box=box, cutoff=cutoff)
 
 

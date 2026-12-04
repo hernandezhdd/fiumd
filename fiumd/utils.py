@@ -7,13 +7,13 @@ import argparse
 import yaml
 import torch
 
-def minimum_image_(delta: torch.Tensor, box: torch.Tensor, offset: torch.Tensor) -> torch.Tensor:
+def minimum_image_(delta: torch.Tensor, box: torch.Tensor, offset: torch.Tensor,
+                   nonperiodic: torch.Tensor = None) -> torch.Tensor:
     """
     Wrap relative vectors into the minimum image of an orthorhombic box, in place.
 
     This is the single place where FiuMD applies periodic boundary conditions to
-    relative vectors (pair list and bonded terms), so changes to the PBC treatment
-    (e.g. non-periodic systems) only need to be made here.
+    relative vectors (pair list and bonded terms).
 
     Parameters
     ----------
@@ -21,8 +21,12 @@ def minimum_image_(delta: torch.Tensor, box: torch.Tensor, offset: torch.Tensor)
         Relative vectors r_a - r_b; modified in place.
     box : torch.Tensor, broadcastable to delta
         Box side lengths for each vector, e.g. ensemble.box[term_to_system].
+        Non-periodic systems have a box of zeros.
     offset : torch.Tensor, same shape as delta
         Preallocated work buffer.
+    nonperiodic : torch.Tensor of bool, broadcastable to delta, optional
+        True for vectors of non-periodic systems, which are left unchanged.
+        Pass None when every system is periodic (no extra work).
 
     Returns
     -------
@@ -32,6 +36,8 @@ def minimum_image_(delta: torch.Tensor, box: torch.Tensor, offset: torch.Tensor)
     offset.div_(box)
     offset.round_()
     offset.mul_(box)
+    if nonperiodic is not None:
+        offset.masked_fill_(nonperiodic, 0.0)   # box = 0 gives inf/nan above; no shift
     delta.sub_(offset)
     return delta
 

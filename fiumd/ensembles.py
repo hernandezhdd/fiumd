@@ -1,3 +1,4 @@
+import warnings
 import torch
 import torch.nn as nn
 # from fiumd.forces import Force
@@ -134,17 +135,20 @@ class Ensemble(nn.Module):
         self.forces = torch.zeros_like(self.positions)
         self.energy = torch.zeros(self.nsystems, device=self.device, dtype=self.dtype)
 
+        # Box side lengths per system; non-periodic systems (System(box=None)) have zeros.
         self.box = torch.stack([s.box.to(self.device, self.dtype) for s in systems], dim=0)
+        self._periodic_flags = [bool(s.periodic) for s in systems]
+        self.periodic = torch.tensor(self._periodic_flags, device=self.device, dtype=torch.bool)
+        self._any_nonperiodic = not all(self._periodic_flags)
 
         self._build_global_pairs_and_maps()
 
         self._box_expanded = self.box[self.pair_to_system]  # shape: (n_pairs, 3)
+        # Mask for minimum_image_ (None when all systems are periodic: no extra work)
+        self._pair_nonperiodic = self.nonperiodic_mask(self.pair_to_system)
 
-        self._box_vectors = (
-            self.box.unsqueeze(-1)
-            * torch.eye(3, device=self.device, dtype=self.dtype)
-        )
-        
+        self._box_vectors = self._nnp_box_vectors()
+
         self.n_pairs = self.global_pair_idx.shape[0]
 
         self.pairs_distances = torch.empty((self.n_pairs,), device=self.device, dtype=self.dtype)
@@ -157,7 +161,68 @@ class Ensemble(nn.Module):
         # self.nl_builder = fiumd.neighbours.NeighbourListBuilder(n_pairs=self.n_pairs, cutoff=cutoff, device=self.device, dtype=self.dtype)
 
         self.force_modules = nn.ModuleList(self._build_force_terms())
-    
+        self._check_cutoffs_vs_box()
+
+    def nonperiodic_mask(self, term_to_system: torch.Tensor):
+        """
+        Bool mask (n_terms, 1), True for terms of non-periodic systems, for
+        fiumd.utils.minimum_image_. None if every system is periodic.
+        """
+        if not self._any_nonperiodic:
+            return None
+        return (~self.periodic)[term_to_system].unsqueeze(-1)
+
+    def _nnp_box_vectors(self):
+        """
+        Box vectors (nsystems, 3, 3) for the NNP, or None if no system is periodic.
+
+        TorchMD-Net applies PBC to all systems of a call or to none. In a mixed
+        ensemble, non-periodic systems get a box so large (NNP_NONPERIODIC_BOX)
+        that no minimum-image shift ever happens, which is equivalent to no box.
+        """
+        if not any(self._periodic_flags):
+            return None
+        box = self.box.clone()
+        box[~self.periodic] = NNP_NONPERIODIC_BOX
+        return box.unsqueeze(-1) * torch.eye(3, device=self.device, dtype=self.dtype)
+
+    def _check_cutoffs_vs_box(self):
+        """
+        Minimum image is only valid for interactions shorter than half the box.
+        For each periodic system: raise if the repulsion cutoff or the NNP cutoff
+        is larger than min(box)/2; warn if pairwise repulsion has no cutoff.
+        """
+        nnp_cutoff = _nnp_cutoff(self.nnp_model)
+        no_cutoff = []
+        for k, (s, periodic) in enumerate(zip(self.systems, self._periodic_flags)):
+            if not periodic:
+                continue
+            half_box = float(self.box[k].min()) / 2
+            if "RepulsionCGForce" in s.params_by_force:
+                c = s.params_by_force["RepulsionCGForce"].get("cutoff", s.cutoff)
+                if c is None:
+                    no_cutoff.append(k)
+                elif float(c) > half_box:
+                    raise ValueError(
+                        f"System {k} ({s!r}): repulsion cutoff {float(c):g} Å is larger than half "
+                        f"the smallest box side ({half_box:g} Å). Use a cutoff <= {half_box:g} Å "
+                        f"or a larger box."
+                    )
+            if nnp_cutoff is not None and nnp_cutoff > half_box:
+                raise ValueError(
+                    f"System {k} ({s!r}): the NNP cutoff {nnp_cutoff:g} Å is larger than half "
+                    f"the smallest box side ({half_box:g} Å). Use a box with all sides >= "
+                    f"{2 * nnp_cutoff:g} Å, or box=None for an isolated molecule."
+                )
+        if no_cutoff:
+            warnings.warn(
+                f"Periodic systems {no_cutoff} have RepulsionCGForce without a cutoff: each "
+                f"pair only interacts through its nearest periodic image, and the energy jumps "
+                f"when a pair distance crosses half the box. Set a cutoff <= min(box)/2, or use "
+                f"box=None for an isolated molecule.",
+                stacklevel=3,
+            )
+
     @property
     def centers_of_geom(self):
         self.centers_of_geom_ = self.reduce_by_system(self.positions, torch.mean, dim=0)  # atomwise mean xyz
@@ -374,7 +439,8 @@ class Ensemble(nn.Module):
         self.pairs_relative_positions.sub_(self.positions[self.global_pair_idx[:, 1]])
     
         # Apply PBC (minimum image) using the preallocated offset buffer
-        fiumd.utils.minimum_image_(self.pairs_relative_positions, self._box_expanded, self._pbc_offset)
+        fiumd.utils.minimum_image_(self.pairs_relative_positions, self._box_expanded, self._pbc_offset,
+                                   self._pair_nonperiodic)
     
         # Compute distances
         self.pairs_distances.copy_(self.pairs_relative_positions.norm(dim=-1))
@@ -433,13 +499,25 @@ class Ensemble(nn.Module):
 
     def set_box(self, box: torch.Tensor):
         """
-        Update the simulation box for each system. Will also update _box_expanded.
+        Update the simulation box for each system, shape (nsystems, 3).
+        Rows of non-periodic systems must stay zero (a system cannot switch
+        between periodic and non-periodic). Also updates the per-pair box, the
+        NNP box and re-checks the cutoffs.
         """
         assert box.shape == self.box.shape, f"Expected shape {self.box.shape}, got {box.shape}"
-        self.box.copy_(box.to(self.device, self.dtype))
-    
+        box = box.to(self.device, self.dtype)
+        if bool((box[~self.periodic] != 0).any()) or not bool((box[self.periodic] > 0).all()):
+            raise ValueError("set_box: periodic systems need positive box sides and non-periodic "
+                             "systems must keep a box of zeros.")
+        self.box.copy_(box)
+
         # Update expanded per-pair box values
         self._box_expanded = self.box[self.pair_to_system]  # re-create on demand
+        self._box_vectors = self._nnp_box_vectors()
+        for f in self.force_modules:
+            if isinstance(f, fiumd.forces.TorchMDNetForce) and self._box_vectors is not None:
+                f.box = self._box_vectors.to(dtype=f.dtype)
+        self._check_cutoffs_vs_box()
 
     def _update_positions_(self, new_positions: torch.Tensor):
         """
@@ -602,6 +680,22 @@ def calc_dists(atom_pos, box, pair_idx=None):
     dist = torch.norm(delta, dim=-1)  # (n_pairs,)
     direction_unitvec = delta / (dist.unsqueeze(-1) + 1e-8)  # Avoid div-by-zero
     return dist, direction_unitvec, delta
+
+
+# Box side (Å) given to the NNP for non-periodic systems in an ensemble that also has
+# periodic ones: large enough that minimum image never shifts an intra-system vector.
+NNP_NONPERIODIC_BOX = 1.0e6
+
+
+def _nnp_cutoff(model):
+    """Upper cutoff (Å) of a TorchMD-Net model, or None if it cannot be found."""
+    if model is None:
+        return None
+    for owner in (getattr(model, "representation_model", None), model):
+        c = getattr(owner, "cutoff_upper", None)
+        if c is not None:
+            return float(c)
+    return None
 
 
 def _check_local_pairs(pairs: torch.Tensor, natoms: int, what: str):

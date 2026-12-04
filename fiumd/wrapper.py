@@ -42,7 +42,10 @@ class WrapperEnsemble(nn.Module):
             # Optional centering by COM
             if wrapidx_per_system is not None and wrapidx_per_system[i] is not None:
                 com = pos_i[wrapidx_per_system[i]].mean(dim=0)
-                pos_i.sub_(com).add_(box_i / 2)
+                pos_i.sub_(com).add_(box_i / 2)   # non-periodic (box 0): centred at the origin
+
+            if not self.ensemble._periodic_flags[i]:
+                continue   # no box to wrap into
 
             for group in self.groups_per_system[i]:
                 tmp_com = pos_i[group].mean(dim=0)

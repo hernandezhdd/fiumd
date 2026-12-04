@@ -22,7 +22,9 @@ class System(nn.Module):
         Parameters
         ----------
 
-        box : torch.Tensor, shape (3,)
+        box : torch.Tensor, shape (3,), or None
+            Side lengths (Å) of the orthorhombic periodic box. None for a
+            non-periodic (isolated, vacuum) system.
         molecule: molecule in system (moleculekit.molecule.Molecule)
         force_terms : force term present. list of str with the names of fiumd.forces.Force subclasses
             For example: {'BondForce', RepulsionCGForce}
@@ -44,6 +46,19 @@ class System(nn.Module):
             if cutoff <= 0:
                 raise ValueError(f"cutoff must be positive, got {cutoff}")
 
+        if box is None:
+            self.periodic = False
+            box = torch.zeros(3)                # internal convention: zeros = no box
+        else:
+            self.periodic = True
+            box = torch.as_tensor(box)
+            if box.shape != (3,):
+                raise ValueError(f"box must have shape (3,) (or be None for a non-periodic "
+                                 f"system), got {tuple(box.shape)}")
+            if not bool(torch.all(torch.isfinite(box) & (box > 0))):
+                raise ValueError(f"box side lengths must be positive and finite, got "
+                                 f"{box.tolist()}. Use box=None for a non-periodic system.")
+
         self.molecule = molecule
         self.box = nn.parameter.Buffer(box)               # (3,)
         self.force_terms = force_terms  # per-interaction type
@@ -53,7 +68,7 @@ class System(nn.Module):
         self.params_by_force = self._build_force_params()
 
     def __repr__(self):
-        return f"<System: {self.natoms} atoms>"
+        return f"<System: {self.natoms} atoms{'' if self.periodic else ', non-periodic'}>"
 
         
     def _build_force_params(self):

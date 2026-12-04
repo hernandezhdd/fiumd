@@ -152,7 +152,8 @@ class BondForce(Force):
             # Bond vector r_a - r_b in the bond's own atom order, with minimum image
             pos = ensemble.positions
             torch.sub(pos[self.global_atom_idx[:, 0]], pos[self.global_atom_idx[:, 1]], out=self.vec)
-            fiumd.utils.minimum_image_(self.vec, ensemble.box[self.term_to_system], self._pbc_offset)
+            fiumd.utils.minimum_image_(self.vec, ensemble.box[self.term_to_system], self._pbc_offset,
+                                       ensemble.nonperiodic_mask(self.term_to_system))
 
             self.x.copy_(self.vec.norm(dim=-1))                                  # r (nbonds,)
             self.forces.copy_(self.vec)
@@ -531,8 +532,10 @@ class DihedralForce(Force):
             # with minimum image
             pos = ensemble.positions
             torch.sub(pos[self.global_atom_idx[:, :3]], pos[self.global_atom_idx[:, 1:]], out=self.vecs)
+            nonperiodic = ensemble.nonperiodic_mask(self.term_to_system)
             fiumd.utils.minimum_image_(self.vecs, ensemble.box[self.term_to_system].unsqueeze(1),
-                                       self._pbc_offset)
+                                       self._pbc_offset,
+                                       None if nonperiodic is None else nonperiodic.unsqueeze(1))
             evaluate_torsion_into(
                 self.pot,
                 self.forces,
