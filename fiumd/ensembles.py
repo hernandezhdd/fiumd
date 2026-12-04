@@ -223,16 +223,16 @@ class Ensemble(nn.Module):
             global_atom_idx, term_to_system = local_to_global_idxs(
                 local_idxs, self.natoms_per_system, device=device
             )
-                  
-            if force_name == "DihedralForce":
-                # map dihedral pairs to global pairs indices (three edges per dihedral)
-                dihedral_pair_maps = torch.stack([
-                    match_pair_indices(self.global_pair_idx,
-                                       global_atom_idx[:, [i, i + 1]],
-                                       max_atom=self.total_atoms)
-                    for i in range(3)
-                ], dim=1)  # shape (n_dihedrals, 3)
 
+            # Bonded terms compute their own bond vectors from positions
+            # (in the order of global_atom_idx), so they are not mapped onto the
+            # pair list (no term_to_pair). Only pairwise nonbonded forces use it.
+            self.term_to_pair_by_force[force_name] = None
+            self.global_atom_idx_by_force[force_name] = global_atom_idx
+            self.term_to_system_by_force[force_name] = term_to_system
+            self.term_to_param_idx_by_force[force_name] = None
+
+            if force_name == "DihedralForce":
                 nparams_per_system = torch.tensor(
                     [s.params_by_force[force_name]['params'].shape[0]
                      if force_name in s.params_by_force else 0
@@ -244,24 +244,7 @@ class Ensemble(nn.Module):
                 term_to_param_idx, param_to_system = local_to_global_idxs(
                     local_param_idxs, nparams_per_system, device=device
                 )
-
-                self.term_to_pair_by_force[force_name] = dihedral_pair_maps
-                self.global_atom_idx_by_force[force_name] = global_atom_idx
-                self.term_to_system_by_force[force_name] = term_to_system
                 self.term_to_param_idx_by_force[force_name] = term_to_param_idx
-
-            else:
-                # 2-body forces: direct mapping
-                term_to_pair = match_pair_indices(
-                    self.global_pair_idx, global_atom_idx, self.total_atoms
-                )  # (n_terms,)
-
-                self.term_to_pair_by_force[force_name] = term_to_pair
-                self.global_atom_idx_by_force[force_name] = global_atom_idx
-                self.term_to_system_by_force[force_name] = term_to_system
-                self.term_to_param_idx_by_force[force_name] = None
-
-
 
         if "RepulsionCGForce" not in self._force_terms:
             return
@@ -388,12 +371,8 @@ class Ensemble(nn.Module):
         self.pairs_relative_positions.copy_(self.positions[self.global_pair_idx[:, 0]])
         self.pairs_relative_positions.sub_(self.positions[self.global_pair_idx[:, 1]])
     
-        # Apply PBC — compute box offset into a buffer first
-        self._pbc_offset.copy_(self.pairs_relative_positions)
-        self._pbc_offset.div_(self._box_expanded)
-        self._pbc_offset.round_()
-        self._pbc_offset.mul_(self._box_expanded)
-        self.pairs_relative_positions.sub_(self._pbc_offset)
+        # Apply PBC (minimum image) using the preallocated offset buffer
+        fiumd.utils.minimum_image_(self.pairs_relative_positions, self._box_expanded, self._pbc_offset)
     
         # Compute distances
         self.pairs_distances.copy_(self.pairs_relative_positions.norm(dim=-1))

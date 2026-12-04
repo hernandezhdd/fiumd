@@ -89,17 +89,15 @@ class BondForce(Force):
         Initialize the BondForce object.
 
         Parameters:
-        - term_to_pair (Tensor): Maps bond pairs to global pairs indices.
-        - force_params (Tensor): Parameters for each bond (e.g., force constants, equilibrium distances).
-        - global_atom_idx (Tensor): List of all unique atom pairs involved in bond interactions globally.
-        - term_to_system (Tensor): Maps each global bond pair to its system index (which system it belongs to).
-        - inplace (bool): If True (default), update the ensemble's energy and forces in-place.
-                          If False, do NOT modify the ensemble, but return computed tensors instead.
-        - explicit_forces (bool): Request explicit forces to be returned
+        - term_to_pair: Unused (None). Bonds compute their own bond vectors from
+          positions, so they do not depend on the ensemble pair list or on the
+          order of the two atoms in a bond.
+        - global_atom_idx (Tensor): (nbonds, 2) global atom indices [a, b] of each bond.
+        - term_to_system (Tensor): Maps each bond to its system index (which system it belongs to).
+        - kwarg_params: 'params' tensor (nbonds, 2) with [k, r0] per bond.
         """
         super().__init__("Bond")
 
-        self.term_to_pair = nn.parameter.Buffer(term_to_pair, persistent=True)
         self.global_atom_idx = nn.parameter.Buffer(global_atom_idx, persistent=True)
         self.term_to_system = nn.parameter.Buffer(term_to_system, persistent=True)
         self.term_to_param_idx = nn.parameter.Buffer(term_to_param_idx, persistent=True) if term_to_param_idx is not None else None
@@ -110,12 +108,14 @@ class BondForce(Force):
         # self.explicit_forces = explicit_forces
         
         # Temporary buffers (non-persistent) matching parameter device and dtype
-        nterms = self.term_to_pair.shape[0]
+        nterms = self.global_atom_idx.shape[0]
         buf_device = self.k.device
         buf_dtype = self.k.dtype
         self.pot = nn.parameter.Buffer(torch.empty(nterms, device=buf_device, dtype=buf_dtype), persistent=False)
         self.x = nn.parameter.Buffer(torch.empty(nterms, device=buf_device, dtype=buf_dtype), persistent=False)
         self.forces = nn.parameter.Buffer(torch.empty((nterms, 3), device=buf_device, dtype=buf_dtype), persistent=False)
+        self.vec = nn.parameter.Buffer(torch.empty((nterms, 3), device=buf_device, dtype=buf_dtype), persistent=False)
+        self._pbc_offset = nn.parameter.Buffer(torch.empty((nterms, 3), device=buf_device, dtype=buf_dtype), persistent=False)
 
     @classmethod
     def build_params(cls,
@@ -135,37 +135,34 @@ class BondForce(Force):
 
     def forward(self, ensemble, inplace=True):
         """
+        Harmonic bonds, V = k (r - r0)^2, with r = |r_a - r_b| (minimum image).
+
         Parameters
         ----------
-        all_distances : torch.Tensor
-            Shape: (npairs_all,)
-        all_unitvec : torch.Tensor
-            Shape: (npairs_all, 3)
-        term_to_pair : torch.Tensor
-            Shape: (nbonds,)
-        force_params : torch.Tensor
-            Shape: (nbonds, 2), with [k, r0]
-        explicit_forces : bool
-            Whether to compute force vectors
-    
+        ensemble : Ensemble
+            Uses ensemble.positions and ensemble.box.
+        inplace : bool
+            If True, add energy/forces into the ensemble; otherwise return them.
+
         Returns
         -------
-        pot : torch.Tensor
-            Shape: (nbonds,)
-        force : torch.Tensor or None
-            Shape: (nbonds, 3) or
+        None if inplace, else (energy (nsystems,), forces (natoms, 3))
         """
-        
-        # Evaluate bond potentials and forces using distances and unit vectors from the ensemble
         with torch.inference_mode():
-            self.x.copy_(ensemble.pairs_distances[self.term_to_pair]) # (nbonds,)
-            self.x.sub_(self.r0)
-    
+            # Bond vector r_a - r_b in the bond's own atom order, with minimum image
+            pos = ensemble.positions
+            torch.sub(pos[self.global_atom_idx[:, 0]], pos[self.global_atom_idx[:, 1]], out=self.vec)
+            fiumd.utils.minimum_image_(self.vec, ensemble.box[self.term_to_system], self._pbc_offset)
+
+            self.x.copy_(self.vec.norm(dim=-1))                                  # r (nbonds,)
+            self.forces.copy_(self.vec)
+            self.forces.div_(self.x.unsqueeze(-1).clamp_min(1e-8))               # unit vector, a <- b
+            self.x.sub_(self.r0)                                                 # r - r0
+
             # self.pot initially holds k*x, becomes k*x^2 after mul_
             self.pot.copy_(self.x)        # (nbonds,)
             self.pot.mul_(self.k)
-            
-            self.forces.copy_(ensemble.pairs_unitvec[self.term_to_pair])      # (nbonds, 3)
+
             self.forces.mul_( 2 * self.pot.unsqueeze(-1) ) # here self.pot is just k*x
     
             self.pot.mul_(self.x)
@@ -495,9 +492,15 @@ class DihedralForce(Force):
                  atom_types: torch.Tensor,
                  kwarg_params: dict[str, torch.Tensor],
                  ):
+        """
+        Dihedral (torsion) terms on atoms [a, b, c, d] (global_atom_idx, shape (nterms, 4)).
+
+        term_to_pair is unused (None): the three bond vectors of each dihedral are
+        computed from positions in the dihedral's own atom order, so the result
+        does not depend on how atoms are numbered.
+        """
         super().__init__("Dihedral")
 
-        self.term_to_pair = nn.parameter.Buffer(term_to_pair, persistent=True)
         self.global_atom_idx = nn.parameter.Buffer(global_atom_idx, persistent=True)
         self.term_to_system = nn.parameter.Buffer(term_to_system, persistent=True)
         self.term_to_param_idx = nn.parameter.Buffer(term_to_param_idx, persistent=True)
@@ -507,11 +510,14 @@ class DihedralForce(Force):
         self.periodicity = nn.parameter.Buffer(kwarg_params['params'][:, 2], persistent=True)
 
         # Temporary buffers (non-persistent) matching parameter device and dtype
-        nterms = self.term_to_pair.shape[0]
+        nterms = self.global_atom_idx.shape[0]
         buf_device = self.k.device
         buf_dtype = self.k.dtype
         self.pot = nn.parameter.Buffer(torch.empty(nterms, device=buf_device, dtype=buf_dtype), persistent=False)
         self.forces = nn.parameter.Buffer(torch.empty((nterms, 4, 3), device=buf_device, dtype=buf_dtype), persistent=False)
+        # Bond vectors [r_a - r_b, r_b - r_c, r_c - r_d] of each dihedral
+        self.vecs = nn.parameter.Buffer(torch.empty((nterms, 3, 3), device=buf_device, dtype=buf_dtype), persistent=False)
+        self._pbc_offset = nn.parameter.Buffer(torch.empty((nterms, 3, 3), device=buf_device, dtype=buf_dtype), persistent=False)
 
 
     @classmethod
@@ -521,13 +527,18 @@ class DihedralForce(Force):
 
     def forward(self, ensemble, inplace=True):
         with torch.inference_mode():
+            # vecs[:, i] = r_i - r_{i+1} for the atoms (a, b, c, d) of each dihedral,
+            # with minimum image
+            pos = ensemble.positions
+            torch.sub(pos[self.global_atom_idx[:, :3]], pos[self.global_atom_idx[:, 1:]], out=self.vecs)
+            fiumd.utils.minimum_image_(self.vecs, ensemble.box[self.term_to_system].unsqueeze(1),
+                                       self._pbc_offset)
             evaluate_torsion_into(
                 self.pot,
                 self.forces,
-                all_relative_positions=ensemble.pairs_relative_positions,
-                all_distances=ensemble.pairs_distances,
-                dihedral_idx_map=self.term_to_pair,
-                torsion_param_map=self.term_to_param_idx,
+                r12=self.vecs[:, 0],
+                r23=self.vecs[:, 1],
+                r34=self.vecs[:, 2],
                 k=self.k,
                 phi0=self.phi0,
                 periodicity=self.periodicity,
@@ -574,22 +585,19 @@ def evaluate_torsion_into(
     pot: torch.Tensor,
     forces: torch.Tensor,  # shape (n_terms, 4, 3)
     *,
-    all_relative_positions: torch.Tensor,
-    all_distances: torch.Tensor,
-    dihedral_idx_map: torch.Tensor,     # shape (n_terms, 3)
-    torsion_param_map: torch.Tensor,    # shape (n_terms,)
+    r12: torch.Tensor,                  # shape (n_terms, 3), r_a - r_b
+    r23: torch.Tensor,                  # shape (n_terms, 3), r_b - r_c
+    r34: torch.Tensor,                  # shape (n_terms, 3), r_c - r_d
     k: torch.Tensor,
     phi0: torch.Tensor,
     periodicity: torch.Tensor,
 ):
     """
-    Computes torsion energy and forces for a set of dihedral terms.
+    Computes torsion energy and forces for a set of dihedral terms (a, b, c, d),
+    from the three bond vectors in the dihedral's own atom order.
+    forces[:, i] is the force on atom i of (a, b, c, d).
     """
     eps = 1e-8
-
-    r12 = all_relative_positions[dihedral_idx_map[:, 0]]  # shape (n_terms, 3)
-    r23 = all_relative_positions[dihedral_idx_map[:, 1]]
-    r34 = all_relative_positions[dihedral_idx_map[:, 2]]
 
     crossA = torch.cross(r12, r23, dim=1)
     crossB = torch.cross(r23, r34, dim=1)
@@ -626,7 +634,7 @@ def evaluate_torsion_into(
         2 * k * angle_diff
     )
 
-    norm_r23 = all_distances[dihedral_idx_map[:, 1]]
+    norm_r23 = r23.norm(dim=-1)
     norm_r23_sq = norm_r23.pow(2).clamp(min=eps)
 
     dot12 = (r12 * r23).sum(dim=1)

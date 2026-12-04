@@ -51,6 +51,21 @@ def chain(n, seed):
     return mol, torch.tensor(xyz, dtype=DTYPE)
 
 
+def molecule_from_bonds(bonds, types):
+    """Molecule with the given bond graph (any topology: branches, rings, several
+    molecules); angles and dihedrals are derived from the bonds."""
+    from moleculekit.util import guessAnglesAndDihedrals
+
+    n = len(types)
+    mol = Molecule().empty(n)
+    mol.atomtype[:] = types
+    mol.masses = np.full(n, 12.0, dtype=np.float32)
+    mol.charge[:] = 0.0
+    mol.bonds = np.asarray(bonds, dtype=np.uint32).reshape(-1, 2)
+    mol.angles, mol.dihedrals = guessAnglesAndDihedrals(mol.bonds)
+    return mol
+
+
 def system_from_molecule(mol, force_terms, param_terms=ALL_PARAM_TERMS, side=60.0, cutoff=None):
     params = Parameters(FakeFF(), mol, param_terms, precision=DTYPE)
     box = torch.full((3,), side, dtype=DTYPE)
