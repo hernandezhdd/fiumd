@@ -1,6 +1,0 @@
-#!/bin/bash
-DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
-FIUMDHOME=$DIR/..
-export PYTHONPATH=$FIUMDHOME
-ARGS="${@:1}"
-python $FIUMDHOME/fiumd/run.py $ARGS
