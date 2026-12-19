@@ -255,14 +255,17 @@ class Ensemble(nn.Module):
                     self._force_terms.append(force_name)
                     self._param_names_by_force[force_name] = params.keys()
 
-        # Build all (i < j) intra-system pairs
+        # Build all (i < j) intra-system pairs, only for the systems that have a force
+        # using the pair list (Force.uses_pair_list, e.g. RepulsionCGForce). Systems with
+        # only bonded and/or NNP forces get no pairs: the pair list costs O(N^2) memory.
+        registry = fiumd.forces.Force.registry
         all_pairs_by_system = []
         for s in self.systems:
-            idx = torch.arange(s.natoms)
-            i, j = torch.meshgrid(idx, idx, indexing='ij')
-            mask = i < j
-            all_pairs = torch.stack([i[mask], j[mask]], dim=1)
-            all_pairs_by_system.append(all_pairs)
+            if any(registry[f].uses_pair_list for f in s.params_by_force):
+                i, j = torch.triu_indices(s.natoms, s.natoms, offset=1)   # row-major, i < j
+                all_pairs_by_system.append(torch.stack([i, j], dim=1))
+            else:
+                all_pairs_by_system.append(torch.empty((0, 2), dtype=torch.long))
 
         self.global_pair_idx, self.pair_to_system = local_to_global_idxs(
             all_pairs_by_system, self.natoms_per_system, device=device
@@ -433,8 +436,12 @@ class Ensemble(nn.Module):
             - Computes relative vectors with PBC: `self.pairs_relative_positions`
             - Computes pairwise distances: `self.pairs_distances`
             - Computes unit direction vectors: `self.pairs_unitvec`
+
+        Does nothing when no system has a force that uses the pair list.
         """
-    
+        if self.n_pairs == 0:
+            return
+
         # Compute relative vectors
         self.pairs_relative_positions.copy_(self.positions[self.global_pair_idx[:, 0]])
         self.pairs_relative_positions.sub_(self.positions[self.global_pair_idx[:, 1]])

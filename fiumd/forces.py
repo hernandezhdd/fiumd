@@ -10,7 +10,10 @@ class Force(nn.Module):
     Each subclass must implement the compute() method.
     """
     registry = {}
-    
+    # True for forces that read the ensemble's all-pairs geometry (pairs_distances,
+    # pairs_unitvec, ...). The Ensemble only builds pairs for systems with such a force.
+    uses_pair_list = False
+
     def __init__(self, name):
         super().__init__()
         self.name = name
@@ -207,6 +210,8 @@ class BondForce(Force):
 
 
 class RepulsionCGForce(Force):
+    uses_pair_list = True
+
     def __init__(self,
                  term_to_pair: torch.Tensor,
                  global_atom_idx: torch.Tensor,
