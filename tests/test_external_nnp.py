@@ -151,5 +151,39 @@ def test_missing_nnp_embeddings_raises_clear_error():
         raise AssertionError("expected ValueError when nnp_embeddings is None")
 
 
+def test_torchmdnet_embeddings_cast_and_validation():
+    import numpy as np
+    from test_boundaries import _tiny_tensornet
+
+    model = _tiny_tensornet(cutoff=5.0)
+    s, xyz = make_system(8, 8, [], side=None)
+    z_long = torch.arange(s.natoms, dtype=torch.long) % 5 + 1
+    ref = Ensemble([s], dtype=DTYPE, nnp_model=model, nnp_embeddings=z_long)
+    ref.set_positions(xyz)
+
+    for z_in in (z_long.to(torch.int32), z_long.numpy().astype(np.int32)):
+        ens = Ensemble([s], dtype=DTYPE, nnp_model=model, nnp_embeddings=z_in)
+        assert ens.force_modules[0].embeddings.dtype == torch.long
+        ens.set_positions(xyz)
+        assert torch.equal(ens.energy, ref.energy)
+        assert torch.equal(ens.forces, ref.forces)
+
+    for bad_dtype in (z_long.to(torch.float32), torch.ones(s.natoms, dtype=torch.bool)):
+        try:
+            Ensemble([s], dtype=DTYPE, nnp_model=model, nnp_embeddings=bad_dtype)
+        except TypeError as e:
+            assert "integer dtype" in str(e)
+        else:
+            raise AssertionError(f"expected TypeError for dtype {bad_dtype.dtype}")
+
+    for bad_shape in (z_long[:-1], z_long.unsqueeze(-1)):
+        try:
+            Ensemble([s], dtype=DTYPE, nnp_model=model, nnp_embeddings=bad_shape)
+        except ValueError as e:
+            assert "1-D with length" in str(e)
+        else:
+            raise AssertionError(f"expected ValueError for shape {tuple(bad_shape.shape)}")
+
+
 if __name__ == "__main__":
     run_tests(globals())

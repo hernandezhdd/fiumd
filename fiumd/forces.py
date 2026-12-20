@@ -384,7 +384,17 @@ class TorchMDNetForce(Force):
         self.box = nn.parameter.Buffer(
             box.detach().to(device=device, dtype=self.dtype)
         ) if box is not None else None
-        self.embeddings = nn.parameter.Buffer(embeddings.detach().to(device=device))
+        emb = torch.as_tensor(embeddings).detach()
+        if emb.is_floating_point() or emb.dtype == torch.bool:
+            raise TypeError(
+                f"TorchMDNetForce embeddings must have integer dtype, got {emb.dtype}."
+            )
+        if emb.ndim != 1 or emb.shape[0] != batch.shape[0]:
+            raise ValueError(
+                f"TorchMDNetForce embeddings must be 1-D with length {batch.shape[0]}, "
+                f"got shape {tuple(emb.shape)}."
+            )
+        self.embeddings = nn.parameter.Buffer(emb.to(device=device, dtype=torch.long))
         self.batch = nn.parameter.Buffer(batch.detach().to(device=device))
 
     def forward(self, ensemble, inplace=True):

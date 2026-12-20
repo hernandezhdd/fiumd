@@ -115,13 +115,26 @@ class Parameters(nn.Module):
 
         self.mapped_atom_types = torch.tensor(indexes)
         self.charges = torch.tensor(mol.charge.astype(np.float64))
-        if mol.masses is not None:
+        has_masses = mol.masses is not None and len(mol.masses) > 0
+        has_ff_prm = ff is not None and getattr(ff, "prm", None) is not None and np.all(mol.atomtype != "")
+        if has_masses and np.all(np.asarray(mol.masses) == 0) and has_ff_prm:
+            self.masses = self._make_masses(ff, mol.atomtype)
+        elif has_masses:
             self.masses = torch.tensor(mol.masses).to(torch.float32)[:, None]
-        elif np.all(mol.atomtype != "") and ff.prm is not None:
+        elif has_ff_prm:
             self.masses = self._make_masses(ff, mol.atomtype)
         else:
             raise RuntimeError(
                 "No masses or atomtypes defined in the Molecule. If you are using MM force-field parameters please read the *.prmtop file with the Molecule class so that atomtypes are set correctly. If you are not using MM force-fields set the atom masses as follows: from moleculekit.periodictable import periodictable; mol.masses = [periodictable[el].mass for el in mol.element]"
+            )
+        if not bool(torch.all(torch.isfinite(self.masses) & (self.masses > 0))):
+            bad = int((~torch.isfinite(self.masses) | (self.masses <= 0)).sum())
+            raise ValueError(
+                f"Parameters requires positive, finite atom masses, but {bad} of "
+                f"{self.natoms} atoms have mass <= 0 or non-finite (common when loading "
+                f"a PDB without a PSF/PRMTOP). Set mol.masses explicitly, e.g.: "
+                f"from moleculekit.periodictable import periodictable; "
+                f"mol.masses = [periodictable[el].mass for el in mol.element]"
             )
         if any(elem in terms for elem in ["lj", "repulsioncg", "repulsion"]):
             self.nonbonded_params = self._make_nonbonded(mol, ff, uqatomtypes)

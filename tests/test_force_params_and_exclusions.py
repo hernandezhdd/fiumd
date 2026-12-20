@@ -170,5 +170,34 @@ def test_exclusions_validation_errors():
             raise AssertionError(f"expected TypeError for exclusions={bad!r}")
 
 
+def test_parameters_nnp_only_and_mass_validation():
+    import numpy as np
+    from fiumd.parameters import Parameters
+
+    mol, _ = chain(6, 12)
+    params = Parameters(None, mol, terms=[], precision=torch.float64)
+    assert params.masses.shape == (6, 1) and torch.all(params.masses == 12.0)
+
+    for bad_masses in (
+        np.zeros(6, dtype=np.float32),
+        np.array([12.0, 0.0, 12.0, 12.0, 12.0, 12.0], dtype=np.float32),
+        np.array([12.0, -1.0, 12.0, 12.0, 12.0, 12.0], dtype=np.float32),
+        np.array([12.0, np.nan, 12.0, 12.0, 12.0, 12.0], dtype=np.float32),
+        np.array([12.0, np.inf, 12.0, 12.0, 12.0, 12.0], dtype=np.float32),
+    ):
+        mol_bad, _ = chain(6, 12)
+        mol_bad.masses = bad_masses
+        _expect_value_error(lambda: Parameters(None, mol_bad, terms=[]), "positive, finite atom masses")
+
+    mol_none, _ = chain(6, 12)
+    mol_none.masses = None
+    try:
+        Parameters(None, mol_none, terms=[])
+    except RuntimeError as e:
+        assert "No masses" in str(e)
+    else:
+        raise AssertionError("expected RuntimeError when masses is None and ff is None")
+
+
 if __name__ == "__main__":
     run_tests(globals())
