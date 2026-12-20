@@ -414,17 +414,28 @@ class Ensemble(nn.Module):
 
             force_modules_list.append(force_module)
 
-        if self.nnp_model:
-            force_module = fiumd.forces.TorchMDNetForce(
-                model=self.nnp_model,
-                embeddings=self.nnp_embeddings,
-                batch=self.atom_to_system,
-                dtype=self.dtype,
-                device=self.device,
-                # box=self.box[0].unsqueeze(1).expand(3, 3) * torch.eye(3, device=self.device)
-                box=self._box_vectors,
-            )
-            force_modules_list.append(force_module)
+        if self.nnp_model is not None:
+            if isinstance(self.nnp_model, fiumd.forces.Force):
+                force_module = self.nnp_model
+                if isinstance(force_module, fiumd.forces.ExternalNNPForce):
+                    force_module._bind(device=self.device, dtype=self.dtype)
+                force_modules_list.append(force_module)
+            else:
+                if self.nnp_embeddings is None:
+                    raise ValueError(
+                        "nnp_embeddings is required when passing a TorchMD-Net model to Ensemble. "
+                        "For a custom PyTorch potential taking (pos, batch, box), wrap it in "
+                        "fiumd.forces.ExternalNNPForce(model)."
+                    )
+                force_module = fiumd.forces.TorchMDNetForce(
+                    model=self.nnp_model,
+                    embeddings=self.nnp_embeddings,
+                    batch=self.atom_to_system,
+                    dtype=self.dtype,
+                    device=self.device,
+                    box=self._box_vectors,
+                )
+                force_modules_list.append(force_module)
 
         return force_modules_list
 
@@ -478,10 +489,9 @@ class Ensemble(nn.Module):
         None if inplace=True,
         else dict of {force_name: (energy, force)} for each term.
         """
-        self.zero_energy_()
-        self.zero_forces_()
-  
         if inplace:
+            self.zero_energy_()
+            self.zero_forces_()
             for f in self.force_modules:
                 f(self, inplace=True)
             return None
@@ -713,10 +723,12 @@ NNP_NONPERIODIC_BOX = 1.0e6
 
 
 def _nnp_cutoff(model):
-    """Upper cutoff (Å) of a TorchMD-Net model, or None if it cannot be found."""
+    """Upper cutoff (Å) of an NNP model (TorchMD-Net or ExternalNNPForce), or None."""
     if model is None:
         return None
-    for owner in (getattr(model, "representation_model", None), model):
+    inner = getattr(model, "model", None)
+    for owner in (model, getattr(model, "representation_model", None),
+                  inner, getattr(inner, "representation_model", None)):
         c = getattr(owner, "cutoff_upper", None)
         if c is not None:
             return float(c)

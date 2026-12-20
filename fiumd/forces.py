@@ -409,76 +409,104 @@ class TorchMDNetForce(Force):
         )[0]
 
         # 3) Accumulate into the ensemble
+        energy = energy.detach().reshape(ensemble.nsystems).to(dtype=ensemble.energy.dtype)
+        forces = forces.detach().to(dtype=ensemble.forces.dtype)
         if inplace:
-            ensemble.energy.add_(energy.detach().squeeze().to(dtype=ensemble.energy.dtype))
-            ensemble.forces.add_(forces.to(dtype=ensemble.forces.dtype))
+            ensemble.energy.add_(energy)
+            ensemble.forces.add_(forces)
             return None
         else:
-            return (
-                energy.to(dtype=ensemble.energy.dtype),
-                forces.to(dtype=ensemble.forces.dtype),
-            )
+            return energy, forces
+
+    def attrs_info(self):
+        fiumd.utils.attrs_info(self)
+
+    def methods_info(self):
+        fiumd.utils.methods_info(self)
 
 
-# class TorchMDNetForce(Force):
-#     def __init__(self,
-#                  model: nn.Module,
-#                  embeddings: torch.Tensor,
-#                  batch: torch.Tensor,
-#                  # output_transform=None,
-#                  dtype=torch.float32,
-#                  device="cpu",
-#                  box=None, 
-#                 ):
+class ExternalNNPForce(Force):
+    """
+    Generic wrapper for any differentiable PyTorch potential or NNP.
 
-#         super().__init__("TorchMDNet")
-#         self.model = model.eval().to(device)
-#         # self.device = device
-#         self.dtype = dtype
-#         # box = getattr(ensemble, "box", None)
+    Wraps a callable or ``nn.Module`` with signature::
 
-#         self.box = nn.parameter.Buffer(box.to(self.dtype)) if box is not None else None
+        energy = model(pos, batch, box)          # returns_forces=False (default)
+        energy, forces = model(pos, batch, box)  # returns_forces=True
 
-#         # self.output_transformer = (
-#         #     lambda e, f: (e, f) if output_transform is None else output_transform
-#         # )
+    where:
+    - ``pos``: ``(total_atoms, 3)`` tensor with ``requires_grad=True``
+    - ``batch``: ``(total_atoms,)`` long tensor mapping each atom to its system index
+    - ``box``: ``(nsystems, 3, 3)`` diagonal box matrices, or ``None`` if all systems
+      are non-periodic
+    - ``energy``: ``(nsystems,)`` or ``(nsystems, 1)`` per-system potential energies
+    """
+    def __init__(
+        self,
+        model,
+        dtype=None,
+        device=None,
+        returns_forces: bool = False,
+        cutoff: float | None = None,
+        name: str = "ExternalNNP",
+    ):
+        super().__init__(name)
+        if not callable(model):
+            raise TypeError(f"model must be callable, got {type(model).__name__}")
+        if cutoff is not None:
+            cutoff = float(cutoff)
+            if cutoff <= 0:
+                raise ValueError(f"cutoff must be positive, got {cutoff}")
+        self.dtype = dtype
+        self.returns_forces = bool(returns_forces)
+        self.cutoff_upper = cutoff
+        self.model = model
+        if device is not None or dtype is not None:
+            self._bind(device=device, dtype=dtype)
 
-#         self.embeddings = nn.parameter.Buffer(embeddings)
-#         self.batch = nn.parameter.Buffer(batch)
+    def _bind(self, device, dtype):
+        if self.dtype is None:
+            self.dtype = dtype
+        if isinstance(self.model, nn.Module):
+            self.model = self.model.eval()
+            if device is not None or self.dtype is not None:
+                self.model = self.model.to(device=device, dtype=self.dtype)
+            for p in self.model.parameters():
+                p.requires_grad_(False)
 
-#         # self.pot = nn.parameter.Buffer(torch.empty(npairs), persistent=False)
-#         # self.forces = nn.parameter.Buffer(torch.empty((npairs, 3)), persistent=False)
+    def forward(self, ensemble, inplace=True):
+        model_dtype = self.dtype or ensemble.dtype
+        pos = ensemble.positions.detach().to(dtype=model_dtype).clone().requires_grad_(True)
+        box = (
+            None
+            if ensemble._box_vectors is None
+            else ensemble._box_vectors.detach().to(dtype=model_dtype)
+        )
+        batch = ensemble.atom_to_system
 
-#     def forward(self, ensemble, inplace=True):
-#         # 1) Enable no-grad for model weights/buffers:
-#         with torch.inference_mode():
-#             # We still keep requires_grad on positions so we can take grad below
-#             energy, _ = self.model(
-#                 self.embeddings,
-#                 ensemble.positions,
-#                 self.batch,
-#                 self.box,
-#             )
+        if self.returns_forces:
+            energy, forces = self.model(pos, batch, box)
+        else:
+            energy = self.model(pos, batch, box)
+            if energy.requires_grad:
+                forces = -torch.autograd.grad(
+                    energy,
+                    pos,
+                    grad_outputs=torch.ones_like(energy),
+                    create_graph=False,
+                    retain_graph=False,
+                )[0]
+            else:
+                forces = torch.zeros_like(pos)
 
-#         # 2) Compute forces as negative gradient w.r.t. positions
-#         #    NOTE: create_graph=False since we don't need higher-order grads
-#         forces = -torch.autograd.grad(
-#             energy,
-#             ensemble.positions,
-#             grad_outputs=torch.ones_like(energy),
-#             create_graph=False,
-#             retain_graph=False,
-#         )[0]
-
-#         # 3) Accumulate into the ensemble
-#         if inplace:
-#             # Add energy (we detach since we only need the value):
-#             ensemble.energy.add_(energy.detach().squeeze())
-#             # Add forces (already detached from model weights):
-#             ensemble.forces.add_(forces)
-#             return None
-#         else:
-#             return energy, forces
+        energy = energy.detach().reshape(ensemble.nsystems).to(dtype=ensemble.energy.dtype)
+        forces = forces.detach().to(dtype=ensemble.forces.dtype)
+        if inplace:
+            ensemble.energy.add_(energy)
+            ensemble.forces.add_(forces)
+            return None
+        else:
+            return energy, forces
 
     def attrs_info(self):
         fiumd.utils.attrs_info(self)
