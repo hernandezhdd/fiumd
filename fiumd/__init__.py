@@ -12,8 +12,4 @@ from . import wrapper
 
 from . import forcefields
 
-# # Optional: version info
-# from ._version import __version__
-
-
-# __version__ = _version.get_versions()["version"]
+__version__ = _version.get_versions()["version"]
