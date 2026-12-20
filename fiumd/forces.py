@@ -155,8 +155,9 @@ class BondForce(Force):
             # Bond vector r_a - r_b in the bond's own atom order, with minimum image
             pos = ensemble.positions
             torch.sub(pos[self.global_atom_idx[:, 0]], pos[self.global_atom_idx[:, 1]], out=self.vec)
-            fiumd.utils.minimum_image_(self.vec, ensemble.box[self.term_to_system], self._pbc_offset,
-                                       ensemble.nonperiodic_mask(self.term_to_system))
+            if ensemble._any_periodic:
+                fiumd.utils.minimum_image_(self.vec, ensemble.box[self.term_to_system], self._pbc_offset,
+                                           ensemble.nonperiodic_mask(self.term_to_system))
 
             self.x.copy_(self.vec.norm(dim=-1))                                  # r (nbonds,)
             self.forces.copy_(self.vec)
@@ -381,18 +382,14 @@ class TorchMDNetForce(Force):
 
         # Register buffers
         self.box = nn.parameter.Buffer(
-            box.to(device=device, dtype=self.dtype)
+            box.detach().to(device=device, dtype=self.dtype)
         ) if box is not None else None
-        self.embeddings = nn.parameter.Buffer(embeddings.to(device=device))
-        self.batch = nn.parameter.Buffer(batch.to(device=device))
+        self.embeddings = nn.parameter.Buffer(embeddings.detach().to(device=device))
+        self.batch = nn.parameter.Buffer(batch.detach().to(device=device))
 
     def forward(self, ensemble, inplace=True):
         # Ensure positions require grad and match model dtype
         pos = ensemble.positions.detach().to(dtype=self.dtype).clone().requires_grad_(True)
-     
-        self.box = self.box.detach().clone() if self.box is not None else None
-        self.batch = self.batch.detach().clone() if self.batch is not None else None
-        self.embeddings = self.embeddings.detach().clone()
 
         # 1) Forward through model (normal grad tracking)
         energy, _ = self.model(
@@ -537,10 +534,11 @@ class DihedralForce(Force):
             # with minimum image
             pos = ensemble.positions
             torch.sub(pos[self.global_atom_idx[:, :3]], pos[self.global_atom_idx[:, 1:]], out=self.vecs)
-            nonperiodic = ensemble.nonperiodic_mask(self.term_to_system)
-            fiumd.utils.minimum_image_(self.vecs, ensemble.box[self.term_to_system].unsqueeze(1),
-                                       self._pbc_offset,
-                                       None if nonperiodic is None else nonperiodic.unsqueeze(1))
+            if ensemble._any_periodic:
+                nonperiodic = ensemble.nonperiodic_mask(self.term_to_system)
+                fiumd.utils.minimum_image_(self.vecs, ensemble.box[self.term_to_system].unsqueeze(1),
+                                           self._pbc_offset,
+                                           None if nonperiodic is None else nonperiodic.unsqueeze(1))
             evaluate_torsion_into(
                 self.pot,
                 self.forces,

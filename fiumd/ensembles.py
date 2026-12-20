@@ -92,16 +92,16 @@ class Ensemble(nn.Module):
         Reduce a global tensor per system (e.g., torch.mean over atoms).
     compute_forces(inplace=True)
         Compute all force contributions and update energy/forces.
-    info()
-        Print internal attributes (shapes, dtypes, devices) for quick inspection.
+    attrs_info() / methods_info()
+        Print internal attributes (shapes, dtypes, devices) or public methods for quick inspection.
 
     Example:
     --------
-    >>> ensemble = Ensemble(systems=my_systems, parameters=my_params, device="cuda", dtype=torch.float64)
+    >>> ensemble = Ensemble(systems=my_systems, device="cuda", dtype=torch.float64)
     >>> ensemble.set_positions(new_positions)
     >>> ensemble.compute_forces()
     >>> print(ensemble.energy)
-    >>> ensemble.info()
+    >>> ensemble.attrs_info()
     """
     def __init__(self, systems: list, device="cpu",
                  dtype=torch.float32,
@@ -131,6 +131,7 @@ class Ensemble(nn.Module):
         self.positions = torch.zeros((self.total_atoms, 3),
                                      requires_grad=False,
                                      device=self.device, dtype=self.dtype)
+        self._positions_set = False
         self.velocities = torch.zeros_like(self.positions)
         self.forces = torch.zeros_like(self.positions)
         self.energy = torch.zeros(self.nsystems, device=self.device, dtype=self.dtype)
@@ -139,6 +140,7 @@ class Ensemble(nn.Module):
         self.box = torch.stack([s.box.to(self.device, self.dtype) for s in systems], dim=0)
         self._periodic_flags = [bool(s.periodic) for s in systems]
         self.periodic = torch.tensor(self._periodic_flags, device=self.device, dtype=torch.bool)
+        self._any_periodic = any(self._periodic_flags)
         self._any_nonperiodic = not all(self._periodic_flags)
 
         self._build_global_pairs_and_maps()
@@ -180,24 +182,26 @@ class Ensemble(nn.Module):
         ensemble, non-periodic systems get a box so large (NNP_NONPERIODIC_BOX)
         that no minimum-image shift ever happens, which is equivalent to no box.
         """
-        if not any(self._periodic_flags):
+        if not self._any_periodic:
             return None
         box = self.box.clone()
         box[~self.periodic] = NNP_NONPERIODIC_BOX
         return box.unsqueeze(-1) * torch.eye(3, device=self.device, dtype=self.dtype)
 
-    def _check_cutoffs_vs_box(self):
+    def _check_cutoffs_vs_box(self, box=None):
         """
         Minimum image is only valid for interactions shorter than half the box.
         For each periodic system: raise if the repulsion cutoff or the NNP cutoff
         is larger than min(box)/2; warn if pairwise repulsion has no cutoff.
         """
+        if box is None:
+            box = self.box
         nnp_cutoff = _nnp_cutoff(self.nnp_model)
         no_cutoff = []
         for k, (s, periodic) in enumerate(zip(self.systems, self._periodic_flags)):
             if not periodic:
                 continue
-            half_box = float(self.box[k].min()) / 2
+            half_box = float(box[k].min()) / 2
             if "RepulsionCGForce" in s.params_by_force:
                 c = s.params_by_force["RepulsionCGForce"].get("cutoff", s.cutoff)
                 if c is None:
@@ -231,8 +235,8 @@ class Ensemble(nn.Module):
 
     @property
     def centers_of_mass(self):
-        total_system_inv_mass = 1.0 / self.reduce_by_system(self.masses, torch.sum, dim=0).unsqueeze(-1)
-        self.centers_of_mass_ = total_system_inv_mass * self.reduce_by_system(self.positions * self.masses, torch.sum, dim=0)  # atomwise mean xyz
+        total_system_inv_mass = 1.0 / self.reduce_by_system(self.masses, torch.sum, dim=0)
+        self.centers_of_mass_ = total_system_inv_mass * self.reduce_by_system(self.positions * self.masses, torch.sum, dim=0)
         return self.centers_of_mass_
 
     def _build_global_pairs_and_maps(self):
@@ -447,8 +451,9 @@ class Ensemble(nn.Module):
         self.pairs_relative_positions.sub_(self.positions[self.global_pair_idx[:, 1]])
     
         # Apply PBC (minimum image) using the preallocated offset buffer
-        fiumd.utils.minimum_image_(self.pairs_relative_positions, self._box_expanded, self._pbc_offset,
-                                   self._pair_nonperiodic)
+        if self._any_periodic:
+            fiumd.utils.minimum_image_(self.pairs_relative_positions, self._box_expanded, self._pbc_offset,
+                                       self._pair_nonperiodic)
     
         # Compute distances
         self.pairs_distances.copy_(self.pairs_relative_positions.norm(dim=-1))
@@ -493,6 +498,7 @@ class Ensemble(nn.Module):
             f"Expected shape {self.positions.shape}, got {positions.shape}"
         self.positions = positions.detach().to(self.device, self.dtype)
         self.positions.requires_grad_(False)
+        self._positions_set = True
 
         self._update_pairs_geometry_()
         self.compute_forces()  # Initialize forces consistent with the new positions
@@ -509,14 +515,20 @@ class Ensemble(nn.Module):
         """
         Update the simulation box for each system, shape (nsystems, 3).
         Rows of non-periodic systems must stay zero (a system cannot switch
-        between periodic and non-periodic). Also updates the per-pair box, the
-        NNP box and re-checks the cutoffs.
+        between periodic and non-periodic). Validates the new box and cutoffs
+        before mutating state, then updates the per-pair box, NNP box, and
+        (if positions have been set) pairwise geometry and forces.
         """
-        assert box.shape == self.box.shape, f"Expected shape {self.box.shape}, got {box.shape}"
-        box = box.to(self.device, self.dtype)
-        if bool((box[~self.periodic] != 0).any()) or not bool((box[self.periodic] > 0).all()):
-            raise ValueError("set_box: periodic systems need positive box sides and non-periodic "
-                             "systems must keep a box of zeros.")
+        box = torch.as_tensor(box).detach().to(self.device, self.dtype)
+        if box.shape != self.box.shape:
+            raise ValueError(f"Expected shape {tuple(self.box.shape)}, got {tuple(box.shape)}")
+        if bool((box[~self.periodic] != 0).any()) or not bool(
+            (torch.isfinite(box[self.periodic]) & (box[self.periodic] > 0)).all()
+        ):
+            raise ValueError("set_box: periodic systems need positive, finite box sides and "
+                             "non-periodic systems must keep a box of zeros.")
+        self._check_cutoffs_vs_box(box)
+
         self.box.copy_(box)
 
         # Update expanded per-pair box values
@@ -525,7 +537,11 @@ class Ensemble(nn.Module):
         for f in self.force_modules:
             if isinstance(f, fiumd.forces.TorchMDNetForce) and self._box_vectors is not None:
                 f.box = self._box_vectors.to(dtype=f.dtype)
-        self._check_cutoffs_vs_box()
+
+        if self._positions_set:
+            self._update_pairs_geometry_()
+            self.compute_forces()
+            self.forces.requires_grad_(False)
 
     def _update_positions_(self, new_positions: torch.Tensor):
         """
@@ -538,6 +554,7 @@ class Ensemble(nn.Module):
             The updated atom positions (e.g., after integration).
         """
         self.positions.copy_(new_positions)
+        self._positions_set = True
 
     def _update_velocities_(self, new_velocities: torch.Tensor):
         """

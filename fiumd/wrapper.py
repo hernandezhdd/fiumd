@@ -14,7 +14,7 @@ class WrapperEnsemble(nn.Module):
         for system in ensemble.systems:
             groups, nongrouped = self._calculate_molecule_groups(
                 natoms=system.natoms,
-                bonds=system.molecule.bonds,
+                bonds=system.topology_bonds().cpu().numpy(),
                 device=ensemble.device
             )
             self.groups_per_system.append(groups)
@@ -61,7 +61,7 @@ class WrapperEnsemble(nn.Module):
         if bonds is not None and len(bonds):
             bondGraph = nx.Graph()
             bondGraph.add_nodes_from(range(natoms))
-            bondGraph.add_edges_from(bonds.astype(np.int64))
+            bondGraph.add_edges_from(np.asarray(bonds, dtype=np.int64))
 
             molgroups = list(nx.connected_components(bondGraph))
 
