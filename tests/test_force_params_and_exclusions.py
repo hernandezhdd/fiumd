@@ -62,5 +62,18 @@ def test_single_bead_repulsion_only_with_full_system():
     assert torch.isfinite(ens.energy).all()
 
 
+def test_parameters_info_methods():
+    import io
+    from contextlib import redirect_stdout
+
+    s, _ = make_system(5, 7, ALL_FORCES)
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        s.params.attrs_info()
+        s.params.methods_info()
+    out = buf.getvalue()
+    assert "Attributes" in out and "Public Methods" in out
+
+
 if __name__ == "__main__":
     run_tests(globals())

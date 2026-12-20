@@ -466,8 +466,11 @@ class Parameters(nn.Module):
             self.nonbonded_14_params["params"][:, 1],
         )
 
-    def info(self):
-        fiumd.utils.info(self)
+    def attrs_info(self):
+        fiumd.utils.attrs_info(self)
+
+    def methods_info(self):
+        fiumd.utils.methods_info(self)
 
 
 def calculate_AB(sigma, epsilon):
