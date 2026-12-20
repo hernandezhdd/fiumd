@@ -26,8 +26,9 @@ class System(nn.Module):
             Side lengths (Å) of the orthorhombic periodic box. None for a
             non-periodic (isolated, vacuum) system.
         molecule: molecule in system (moleculekit.molecule.Molecule)
-        force_terms : force term present. list of str with the names of fiumd.forces.Force subclasses
-            For example: {'BondForce', RepulsionCGForce}
+        force_terms : list of str
+            Names of fiumd.forces.Force subclasses active for this system,
+            e.g. ['BondForce', 'RepulsionCGForce', 'DihedralForce'].
         params: fiumd.parameters.Parameters
         cutoff : float or None, optional
             Cutoff distance (in Å) for nonbonded interactions in this system (default: None).
@@ -58,6 +59,15 @@ class System(nn.Module):
             if not bool(torch.all(torch.isfinite(box) & (box > 0))):
                 raise ValueError(f"box side lengths must be positive and finite, got "
                                  f"{box.tolist()}. Use box=None for a non-periodic system.")
+
+        if isinstance(force_terms, str):
+            raise TypeError(
+                f"force_terms must be a list of force names (e.g. [{force_terms!r}]), not a str."
+            )
+        if isinstance(force_terms, (set, frozenset)):
+            force_terms = sorted(force_terms)
+        else:
+            force_terms = list(dict.fromkeys(force_terms))
 
         self.molecule = molecule
         self.box = nn.parameter.Buffer(box)               # (3,)

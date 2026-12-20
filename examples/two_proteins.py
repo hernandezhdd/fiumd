@@ -25,7 +25,7 @@ from fiumd.parameters import Parameters
 from fiumd.systems import System
 
 BOLTZMANN = 0.001987191  # kcal/mol/K
-FORCE_TERMS = {"BondForce", "RepulsionCGForce", "DihedralForce"}
+FORCE_TERMS = ["BondForce", "RepulsionCGForce", "DihedralForce"]
 PARAM_TERMS = ["Bonds", "RepulsionCG", "Dihedrals"]
 # CA bead type -> embedding of the checkpoints of Majewski et al. (2023)
 EMBEDDINGS = {"CAA": 1, "CAG": 2, "CAF": 3, "CAY": 4, "CAD": 5, "CAE": 6, "CAW": 7, "CAP": 8, "CAN": 9, "CAQ": 10,

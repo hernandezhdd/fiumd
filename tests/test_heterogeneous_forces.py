@@ -54,6 +54,39 @@ def test_force_module_order_is_deterministic():
     ens = build_ensemble(_systems(MIXED_SPECS))
     assert [m.name for m in ens.force_modules] == ["Bond", "RepulsionCG", "Dihedral"]
 
+    # Passing a set still produces a deterministic (sorted) order rather than hash order
+    s_set, xyz = make_system(8, 1, {"RepulsionCGForce", "BondForce", "DihedralForce"})
+    assert s_set.force_terms == ["BondForce", "DihedralForce", "RepulsionCGForce"]
+    ens_set = build_ensemble([(s_set, xyz)])
+    assert [m.name for m in ens_set.force_modules] == ["Bond", "Dihedral", "RepulsionCG"]
+
+    # Passing a bare string raises TypeError instead of iterating its characters
+    try:
+        make_system(8, 1, "BondForce")
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("expected TypeError for str force_terms")
+
+
+def test_centers_of_mass_and_geom():
+    items = _systems(MIXED_SPECS[:3])
+    # Give non-uniform masses so center of mass differs from center of geometry
+    for k, (s, _) in enumerate(items):
+        s.params.masses = torch.arange(1, s.natoms + 1, dtype=s.params.masses.dtype).unsqueeze(-1) * (k + 1)
+    ens = build_ensemble(items)
+
+    com = ens.centers_of_mass
+    cog = ens.centers_of_geom
+    assert com.shape == (len(items), 3)
+    assert cog.shape == (len(items), 3)
+    for k, (s, xyz) in enumerate(items):
+        m = s.params.masses.to(xyz.dtype)
+        expected_com = (xyz * m).sum(dim=0) / m.sum()
+        expected_cog = xyz.mean(dim=0)
+        assert torch.allclose(com[k], expected_com, atol=1e-12)
+        assert torch.allclose(cog[k], expected_cog, atol=1e-12)
+
 
 if __name__ == "__main__":
     run_tests(globals())
