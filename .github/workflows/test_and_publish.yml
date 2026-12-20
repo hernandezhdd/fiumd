@@ -1,7 +1,7 @@
-name: Lint
+name: CI
 
-# There are no unit tests yet. The FiuMD checks used for the paper are the
-# drivers in paper/benchmark/, which need a GPU and the downloaded inputs.
+# Runs lint/build checks and the CPU unit test suite in tests/.
+# The paper benchmarks in paper/benchmark/ require a GPU and downloaded inputs.
 
 on: [push, pull_request]
 
@@ -10,6 +10,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -24,9 +26,51 @@ jobs:
           flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
 
       - name: Byte-compile
-        run: python -m compileall -q fiumd paper examples
+        run: python -m compileall -q fiumd paper examples tests
 
       - name: Build package
         run: |
           pip install build
           python -m build --sdist
+
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Micromamba environment
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: fiumd
+          create-args: >-
+            python=3.10
+            moleculekit
+            parmed
+            pyyaml
+            tqdm
+            pandas
+            networkx
+            scipy
+            pytest
+            pip
+          condarc: |
+            channels:
+              - conda-forge
+              - acellera
+          cache-downloads: true
+
+      - name: Install PyTorch (CPU), TorchMD-Net, and FiuMD
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install torchmd-net==3.0.3
+          pip install --no-deps -e .
+
+      - name: Run unit tests
+        run: |
+          python -c "import fiumd; print('fiumd version:', fiumd.__version__)"
+          pytest tests -v
