@@ -105,7 +105,8 @@ class Ensemble(nn.Module):
     """
     def __init__(self, systems: list, device="cpu",
                  dtype=torch.float32,
-                 nnp_model=None, nnp_embeddings=None):
+                 nnp_model=None, nnp_embeddings=None, 
+                 nnp_charges=None, nnp_spins=None):
         super().__init__()
         self.device = torch.device(device)
         self.dtype = dtype
@@ -114,6 +115,8 @@ class Ensemble(nn.Module):
         self.cutoffs = [getattr(s, "cutoff", None) for s in systems]
         self.nnp_model = nnp_model
         self.nnp_embeddings = nnp_embeddings
+        self.nnp_charges = nnp_charges
+        self.nnp_spins = nnp_spins
         
         self.natoms_per_system = torch.tensor([s.natoms for s in systems], device=self.device, dtype=torch.long)
         self.total_atoms = self.natoms_per_system.sum()
@@ -416,6 +419,11 @@ class Ensemble(nn.Module):
 
         if self.nnp_model is not None:
             if isinstance(self.nnp_model, fiumd.forces.Force):
+
+                if self.nnp_charges is not None or self.nnp_spins is not None:
+                    raise ValueError( "nnp_charges/nnp_spins apply only when nnp_model is a TorchMD-Net model; "
+                    "for a prebuilt Force, pass them to TorchMDNetForce(charges=, spins=).")
+                
                 force_module = self.nnp_model
                 if isinstance(force_module, fiumd.forces.ExternalNNPForce):
                     force_module._bind(device=self.device, dtype=self.dtype)
@@ -434,6 +442,8 @@ class Ensemble(nn.Module):
                     dtype=self.dtype,
                     device=self.device,
                     box=self._box_vectors,
+                    charges= self.nnp_charges,
+                    spins = self.nnp_spins,
                 )
                 force_modules_list.append(force_module)
 
