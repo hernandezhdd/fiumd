@@ -371,7 +371,15 @@ class TorchMDNetForce(Force):
         dtype=torch.float32,
         device="cpu",
         box=None,
+        charges=None,
+        spins=None,
     ):
+        """
+        charges, spins : optional per-system total charge q and spin s, shape
+            (nsystems,). Passed to the model as ``q``/``s`` only when given
+            (TensorNet uses q as a molecule-wise property; other TorchMD-Net
+            models ignore them).
+        """
         super().__init__("TorchMDNet")
         self.dtype = dtype
         # Put model in eval mode and move to device and dtype
@@ -396,17 +404,40 @@ class TorchMDNetForce(Force):
             )
         self.embeddings = nn.parameter.Buffer(emb.to(device=device, dtype=torch.long))
         self.batch = nn.parameter.Buffer(batch.detach().to(device=device))
+        nsystems = int(batch.max().item()) + 1 if batch.numel() else 0
+        self.charges = self._per_system(charges, "charges", nsystems, device)
+        self.spins = self._per_system(spins, "spins", nsystems, device)
+
+    def _per_system(self, values, name, nsystems, device):
+        if values is None:
+            return None
+        t = torch.as_tensor(values).detach().to(device=device, dtype=self.dtype)
+        if t.shape != (nsystems,):
+            raise ValueError(
+                f"TorchMDNetForce {name} must have shape ({nsystems},) (one value per system), "
+                f"got {tuple(t.shape)}."
+            )
+        if not torch.isfinite(t).all():
+            raise ValueError(f"TorchMDNetForce {name} must be finite.")
+        return nn.parameter.Buffer(t)
 
     def forward(self, ensemble, inplace=True):
         # Ensure positions require grad and match model dtype
         pos = ensemble.positions.detach().to(dtype=self.dtype).clone().requires_grad_(True)
 
-        # 1) Forward through model (normal grad tracking)
+        # 1) Forward through model (normal grad tracking); q/s only when set,
+        # so models without these arguments keep working
+        extra = {}
+        if self.charges is not None:
+            extra["q"] = self.charges
+        if self.spins is not None:
+            extra["s"] = self.spins
         energy, _ = self.model(
             self.embeddings,
             pos,
             self.batch,
             self.box,
+            **extra,
         )
 
         # 2) Compute forces as negative gradient w.r.t. positions
