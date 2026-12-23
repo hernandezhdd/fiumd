@@ -220,7 +220,7 @@ def run_nvt_trajectory(
 
     masses_cpu = ens.masses.detach().cpu()
 
-    def record(frame_idx: int, step_num: int):
+    def record(frame_idx: int, step_num: int, ens):
         saved_steps[frame_idx] = step_num
         vel_cpu = ens.velocities.detach().cpu()
         pos_cpu = ens.positions.detach().cpu().double()
@@ -233,13 +233,13 @@ def run_nvt_trajectory(
             rmsd_hist[frame_idx, sys_i] = kabsch_rmsd(p_np, refs_centered[key])
 
     t0 = time.perf_counter()
-    record(0, 0)
+    record(0, 0, ens)
     frame_i = 1
     report_every = max(save_every, (steps // 5 // save_every) * save_every) if steps >= 5 * save_every else steps
     for s in range(1, steps + 1):
         step_fn()
         if s % save_every == 0:
-            record(frame_i, s)
+            record(frame_i, s, ens)
             frame_i += 1
         if report_every > 0 and s % report_every == 0:
             if device.type == "cuda":
@@ -270,7 +270,7 @@ def run_nvt_trajectory(
         rmsd=rmsd_hist,
         wall_seconds=total_s,
     )
-    del eng, ens
+    del eng, ens, step_fn
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
