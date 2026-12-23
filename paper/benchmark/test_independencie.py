@@ -17,8 +17,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from heterogeneous_ensemble import (REPO_ROOT, PRECISIONS, parse_composition, load_molecules,
-                                        build_fiumd, build_torchmd, load_nnp, split_by_system)
+from heterogeneous_ensemble import (REPO_ROOT, PRECISIONS, NNP_CHOICES, DEFAULT_NNP, parse_composition, load_molecules,
+                                        build_fiumd, build_torchmd, load_nnp, split_by_system, nnp_info)
 
 # Box side per species in Å. 'data' keeps the box of each psf/xtc
 BOXES = {
@@ -248,6 +248,7 @@ def write_config(args, outdir):
     import fiumd
 
     config = dict(vars(args))
+    config.update(nnp_info(args))
     config['targets'] = TARGETS
     config['noise_factor'] = NOISE_FACTOR
     config['position_noise'] = POSITION_NOISE
@@ -274,11 +275,11 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--composition', default='cln:32,trp:16,bbl:8,lambda:4')
     p.add_argument('--boxes', nargs='+', choices=list(BOXES), default=list(BOXES))
-    p.add_argument('--nnp', choices=['cln', 'bbl', 'lambda'], default='lambda')
+    p.add_argument('--nnp', choices=NNP_CHOICES, default=DEFAULT_NNP)
     p.add_argument('--precision', choices=list(PRECISIONS), default='float64')
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--datos_dir', default=str(REPO_ROOT / 'datos'))
-    p.add_argument('--outdir', default=str(REPO_ROOT / 'results' / 'a2_nve'))
+    p.add_argument('--outdir', default=str(REPO_ROOT / 'results' / 'v0.2' / 'a2_forces'))
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     args = p.parse_args()
 

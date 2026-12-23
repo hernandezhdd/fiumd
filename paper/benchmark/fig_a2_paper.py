@@ -408,9 +408,9 @@ def plot_nve(npz_path, engine, top, outdir):
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--fuerzas', default='results/a2_nve/run5', help='folder with fuerzas_<box set>.npz')
-    p.add_argument('--nve', default='results/a2_nve/run3/nve', help='folder with nve_<box set>.npz')
-    p.add_argument('--outdir', default='results/a2_nve/figures')
+    p.add_argument('--fuerzas', default='results/v0.2/a2_forces', help='folder with fuerzas_<box set>.npz')
+    p.add_argument('--nve', default='results/v0.2/a2_nve', help='folder with nve_<box set>.npz')
+    p.add_argument('--outdir', default='results/v0.2/a2_figures')
     args = p.parse_args()
 
     outdir = Path(args.outdir)

@@ -12,9 +12,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from heterogeneous_ensemble import (REPO_ROOT, PRECISIONS, parse_composition, parse_temps, load_molecules,
-                                        make_initial_state, build_fiumd, build_torchmd, load_nnp, split_by_system)
-
+from heterogeneous_ensemble import (REPO_ROOT, PRECISIONS,NNP_CHOICES, DEFAULT_NNP, parse_composition, parse_temps, load_molecules,
+                                        make_initial_state, build_fiumd, build_torchmd, load_nnp, split_by_system, nnp_info)
 
 # Box side per species in Å. 'data' keeps the box of each psf/xtc
 BOXES = {
@@ -258,6 +257,7 @@ def write_config(args, outdir):
     import fiumd
 
     config = dict(vars(args))
+    config.update(nnp_info(args))
     config['dt_per_species'] = DT
     config['threshold'] = THRESHOLD
     config['box_sides'] = {b: BOXES[b] for b in args.boxes}
@@ -281,11 +281,11 @@ if __name__ == '__main__':
     p.add_argument('--steps', type=int, default=1000)
     p.add_argument('--temp', type=float, default=350)
     p.add_argument('--temps', default='', help='T by species, for example cln:300,trp:350')
-    p.add_argument('--nnp', choices=['cln', 'bbl', 'lambda'], default='lambda')
+    p.add_argument('--nnp', choices=NNP_CHOICES, default=DEFAULT_NNP, help = 'checkpoint folder under --datos_dir used for the whole system')
     p.add_argument('--precision', choices=list(PRECISIONS), default='float64')
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--datos_dir', default=str(REPO_ROOT / 'datos'))
-    p.add_argument('--outdir', default=str(REPO_ROOT / 'results' / 'a2_nve'))
+    p.add_argument('--outdir', default=str(REPO_ROOT / 'results' / 'v0.2' / 'a2_nve'))
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     args = p.parse_args()
 
@@ -323,7 +323,9 @@ if __name__ == '__main__':
     for box_set in args.boxes:
         comp, state = runs[box_set]
         species = list(dict.fromkeys(comp))
-        print(f'\nbox set {box_set} ({", ".join(f"{k} {BOXES[box_set][k]}" for k in species)} Å), '
+        sides = BOXES[box_set]
+        label = 'box of each xtc' if sides is None else ', '.join(f'{k} {sides[k]}' for k in species) + ' Å'
+        print(f'\nbox set {box_set} ({label}), '
               f'{len(comp)} systems {dict((k, comp.count(k)) for k in species)}', flush=True)
         div, control = run_box_set(box_set, commons, comp, state, models, args.steps, args.device, dtype)
         failed += print_table(box_set, div, control, comp, args.steps)

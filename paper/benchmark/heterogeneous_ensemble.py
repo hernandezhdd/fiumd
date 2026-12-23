@@ -11,6 +11,7 @@ import json
 from collections import Counter
 import os
 import signal 
+import hashlib
 #ROOTS AND PARAMETERS 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -33,8 +34,8 @@ EMBEDDINGS = {"CAA": 1, "CAG": 2, "CAF": 3, "CAY": 4, "CAD": 5, "CAE": 6, "CAW":
 RESUME_CHECK = ['engine', 'composition', 'temp', 'temps', 'dt', 'dts', 'gamma', 'gammas', 'nnp', 'steps', 'stride', 'seed', 'device', 'initial_state', 'precision']
 
 PRECISIONS = {'float32': torch.float32, 'float64': torch.float64}
-
-
+NNP_CHOICES = ['multiprotein']
+DEFAULT_NNP = 'multiprotein'
 
 def parse_composition(text):
     """
@@ -75,20 +76,17 @@ def load_common_data(molecule_name, molecule_long_name, datos_dir):
     forcefield = f"{datos_dir}/{molecule_name}/{molecule_name}_prior_force_field.yaml"
     topology = f"{datos_dir}/{molecule_name}/{molecule_name}.psf"
     starting_xtc = f"{datos_dir}/{molecule_name}/{molecule_name}_kcenters_32clusters_coords.xtc"
-    coord_file = f"{datos_dir}/{molecule_name}/{molecule_long_name}_5120_ca_coords.npy"
     embeddings_path = f"{datos_dir}/{molecule_name}/{molecule_long_name}_ca_embeddings.npy"
     model_path = f"{datos_dir}/{molecule_name}/model_modified.ckpt"
 
     mol = Molecule(topology)
     mol.read(starting_xtc)
 
-    full_coords = np.load(coord_file)
     embeddings_raw = np.load(embeddings_path).astype(int)
 
     return dict(
         mol=mol,
         forcefield=forcefield,
-        full_coords=full_coords,
         embeddings_raw=embeddings_raw,
         model_path=model_path,
     )
@@ -733,11 +731,22 @@ def stop_on_sigterm(*_):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     sys.exit(143)
 
+def nnp_info(args):
+    '''
+    Path and MD5 of the checkpoint that load_nnp reads
+    '''
+
+    path = Path (args.datos_dir) / args.nnp / 'model_modified.ckpt'
+
+    return dict (nnp_checkpoint = str (path),
+                 nnp_md5 = hashlib.md5(path.read_bytes()).hexdigest()) 
+
 def write_config (args, run_dir):
     import subprocess
     import fiumd
 
     config = dict (vars(args))
+    config.update(nnp_info(args))
     config['torch_version'] = torch.__version__
     config['gpu'] = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
     config['fiumd_commit'] = subprocess.run(['git', '-C', str(Path(fiumd.__file__).parent), 'rev-parse', 'HEAD'],
@@ -762,7 +771,7 @@ if __name__ == "__main__":
     p.add_argument("--run_id", required=True, help="the run is saved in <outdir>/<run_id>")
 
     p.add_argument("--datos_dir", default=str(REPO_ROOT / "datos"))
-    p.add_argument("--outdir", default=str(REPO_ROOT / "results" / "sistemas_multiples"))
+    p.add_argument("--outdir", default=str(REPO_ROOT / "results" / "v0.2" / "sistemas_multiples"))
     p.add_argument("--temp", type=float, default=350)
 
     p.add_argument('--save_every', type=int, default=500, help='frames between writes to disk')
@@ -777,12 +786,9 @@ if __name__ == "__main__":
     p.add_argument('--gamma', type=float, default=1.0, help='unit ps**(-1)')
     p.add_argument('--dts', default='', help='dt by species in fs, for example bbl:0.5,lambda:0.5; the rest use --dt')
     p.add_argument('--gammas', default='', help='gamma by species in ps**(-1), for example cln:0.5; the rest use --gamma')
-
-
-
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
 
-    p.add_argument('--nnp', choices=['cln', 'bbl', 'lambda'], required=True, help='species whose checkpoint is used for the whole system')
+    p.add_argument('--nnp', choices=NNP_CHOICES, default=DEFAULT_NNP,   help='checkpoint folder under --datos_dir used for the whole system')
 
 
     args = p.parse_args()

@@ -11,7 +11,7 @@ one panel per protein, target temperature on the x axis.
 
 Also writes a3_ladder.csv, one row per (protein, target T, engine).
 
-Reads the runs of heterogeneous_ensemble.py in results/sistemas_multiples:
+Reads the runs of heterogeneous_ensemble.py in results/v0.2/sistemas_multiples:
 
   a3_escalera_fiumd_{1..4}     Latin square: every run holds the four temperatures at once,
                                one per protein
@@ -21,7 +21,7 @@ The engines are NOT paired: different number of replicas and different initial s
 compared are averages, each with its own error.
 
     python benchmark/fig_a3_paper.py
-    python benchmark/fig_a3_paper.py --discard_ps 50 --plateau_ps 10 25 50 --outdir results/sistemas_multiples/figures
+    python benchmark/fig_a3_paper.py --discard_ps 50 --plateau_ps 10 25 50 --outdir results/v0.2/sistemas_multiples/figures
 '''
 import argparse
 import csv
@@ -319,7 +319,7 @@ def plot_block_curve(groups, outdir):
 
 
 if __name__ == '__main__':
-    base = REPO_ROOT / 'results' / 'sistemas_multiples'
+    base = REPO_ROOT / 'results' / 'v0.2' / 'sistemas_multiples'
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--base', default=str(base), help='folder with the a3_escalera_* runs')
     p.add_argument('--outdir', default=str(base / 'figures'))

@@ -7,7 +7,7 @@ isolated molecule in implicit solvent, so the systems are non-periodic
 
 Needs the inputs of paper/datos (see paper/datos/README.md):
 
-    cd paper && python datos/download_data.py --molecules cln trp lambda \
+    cd paper && python datos/download_data.py --molecules cln trp \
         && python benchmark/check_benchmark_data.py --fix
     python examples/two_proteins.py --datos paper/datos
 """
@@ -58,7 +58,7 @@ def main():
         temps.append(temp)
 
     # One network for both proteins, energies only: FiuMD takes the gradient itself
-    model = load_model(f"{args.datos}/lambda/model_modified.ckpt", derivative=False,
+    model = load_model(f"{args.datos}/multiprotein/model_modified.ckpt", derivative=False,
                        max_num_neighbors=torch.tensor(max(m.numAtoms for m in molecules), device=device))
     bead_ids = torch.tensor([EMBEDDINGS[t] for m in molecules for t in m.atomtype], device=device)
 

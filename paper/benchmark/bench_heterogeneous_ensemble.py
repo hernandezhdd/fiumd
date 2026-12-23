@@ -19,9 +19,9 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from heterogeneous_ensemble import (REPO_ROOT, PRECISIONS, parse_composition, parse_temps, load_molecules,
+from heterogeneous_ensemble import (REPO_ROOT, PRECISIONS,NNP_CHOICES, DEFAULT_NNP, parse_composition, parse_temps, load_molecules,
                                     make_initial_state, molecule_state, build_fiumd, build_torchmd, load_nnp,
-                                    temperature_per_system)
+                                    temperature_per_system, nnp_info)
 
 SPECIES = ['cln', 'trp', 'bbl', 'lambda']
 MODES = ['het', 'fiumd_seq', 'torchmd_seq']
@@ -58,9 +58,6 @@ def time_full_steps(step_fn, nsteps, n_repeats, warmup, device):
         torch.cuda.max_memory_allocated(device) / 1024**2 if device.type == "cuda" else float("nan")
     )
     return np.array(per_repeat_ms), peak_mem_mb
-
-
-
 class OutOfMemory(Exception):
     pass
 
@@ -203,6 +200,7 @@ def write_config(args, outdir):
     import fiumd
 
     config = dict(vars(args))
+    config.update(nnp_info(args))
     config.update(dt_fs=DT, gamma=GAMMA, temp=TEMP)
     config['fiumd_commit'] = subprocess.run(['git', '-C', str(Path(fiumd.__file__).parent), 'rev-parse', 'HEAD'],
                                             capture_output=True, text=True).stdout.strip() or None
@@ -221,11 +219,11 @@ if __name__ == '__main__':
     p.add_argument('--nsteps', type=int, default=100)
     p.add_argument('--n_repeats', type=int, default=5)
     p.add_argument('--warmup', type=int, default=20)
-    p.add_argument('--nnp', choices=['cln', 'bbl', 'lambda'], default='lambda')
+    p.add_argument('--nnp', choices=NNP_CHOICES, default=DEFAULT_NNP, help='checkpoint folder under --datos_dir used for the whole system')
     p.add_argument('--precision', choices=list(PRECISIONS), default='float32')
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--datos_dir', default=str(REPO_ROOT / 'datos'))
-    p.add_argument('--outdir', default=str(REPO_ROOT / 'results' / 'b1'))
+    p.add_argument('--outdir', default=str(REPO_ROOT / 'results' / 'v0.2' / 'b1'))
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     p.add_argument('--check', action='store_true', help='M = 4, 10 pasos de cada modo, y sale')
     args = p.parse_args()
