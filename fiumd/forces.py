@@ -376,9 +376,10 @@ class TorchMDNetForce(Force):
     ):
         """
         charges, spins : optional per-system total charge q and spin s, shape
-            (nsystems,). Passed to the model as ``q``/``s`` only when given
-            (TensorNet uses q as a molecule-wise property; other TorchMD-Net
-            models ignore them).
+            (nsystems,). Distinct from per-atom ``Parameters.charges``.
+            Passed to the model as ``q``/``s`` only when given (TensorNet uses
+            ``q`` as a molecule-wise property and ignores ``s``; other
+            TorchMD-Net models ignore them unless supported).
         """
         super().__init__("TorchMDNet")
         self.dtype = dtype
@@ -411,7 +412,12 @@ class TorchMDNetForce(Force):
     def _per_system(self, values, name, nsystems, device):
         if values is None:
             return None
-        t = torch.as_tensor(values).detach().to(device=device, dtype=self.dtype)
+        raw = torch.as_tensor(values).detach()
+        if raw.dtype == torch.bool:
+            raise TypeError(
+                f"TorchMDNetForce {name} must be numeric, not bool."
+            )
+        t = raw.to(device=device, dtype=self.dtype)
         if t.shape != (nsystems,):
             raise ValueError(
                 f"TorchMDNetForce {name} must have shape ({nsystems},) (one value per system), "

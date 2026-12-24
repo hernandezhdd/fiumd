@@ -59,6 +59,26 @@ class _NoChargeModel(nn.Module):
         return e, None
 
 
+class _ChargeSpinModel(nn.Module):
+    """Mock model that uses both q and s and records what forward received."""
+
+    def __init__(self):
+        super().__init__()
+        self.last_q = None
+        self.last_s = None
+
+    def forward(self, z, pos, batch, box, q=None, s=None):
+        self.last_q = None if q is None else q.detach().clone()
+        self.last_s = None if s is None else s.detach().clone()
+        nsys = int(batch.max().item()) + 1
+        q_atom = torch.zeros_like(batch, dtype=pos.dtype) if q is None else q[batch]
+        s_atom = torch.zeros_like(batch, dtype=pos.dtype) if s is None else s[batch]
+        scale = (1.0 + q_atom) * (1.0 + 2.0 * s_atom)
+        e = torch.zeros(nsys, 1, dtype=pos.dtype)
+        e.index_add_(0, batch, (scale * (pos ** 2).sum(-1)).unsqueeze(-1))
+        return e, None
+
+
 def test_nnp_charge_spin():
     model = _tiny_tensornet(cutoff=5.0)
     items = _items()
@@ -95,19 +115,29 @@ def test_nnp_charge_spin():
     assert torch.allclose(ens.energy, manual.energy, **tol), "Ensemble passthrough: energy"
     assert torch.allclose(ens.forces, manual.forces, **tol), "Ensemble passthrough: forces"
 
-    # 5. validation: one finite value per system
+    # 5. validation: one finite numeric value per system
     items2 = _items(2)
-    for bad in ([1.0], [1.0, 2.0, 3.0], [[1.0, 2.0]], [float("nan"), 0.0]):
+    for bad in ([1.0], [1.0, 2.0, 3.0], [[1.0, 2.0]], [float("nan"), 0.0], [float("inf"), 0.0]):
         for key in ("charges", "spins"):
             _expect_value_error(lambda: _ensemble(items2, model, **{key: bad}),
                                 key, f"TorchMDNetForce {key}={bad}")
     _expect_value_error(lambda: _default_ensemble(items2, model, nnp_charges=[1.0, 2.0, 3.0]),
                         "charges", "Ensemble nnp_charges with wrong shape")
+    for bad_bool in ([True, False], torch.tensor([True, False])):
+        for key in ("charges", "spins"):
+            try:
+                _ensemble(items2, model, **{key: bad_bool})
+            except TypeError as e:
+                assert "bool" in str(e), f"TorchMDNetForce {key}={bad_bool}: unexpected message {e}"
+            else:
+                raise AssertionError(f"TorchMDNetForce {key}={bad_bool}: expected TypeError")
 
-    # 6. q/s are rejected next to a prebuilt Force
+    # 6. q/s are rejected when nnp_model is None or a prebuilt Force
     s, _ = make_system(6, 7, [], side=None)
     nnp = ExternalNNPForce(lambda pos, batch, box: (pos ** 2).sum().reshape(1))
     for key in ("nnp_charges", "nnp_spins"):
+        _expect_value_error(lambda: Ensemble([s], dtype=DTYPE, nnp_model=None, **{key: [1.0]}),
+                            "nnp_charges/nnp_spins", f"{key} without nnp_model")
         _expect_value_error(lambda: Ensemble([s], dtype=DTYPE, nnp_model=nnp, **{key: [1.0]}),
                             "nnp_charges/nnp_spins", f"{key} with a prebuilt Force")
 
@@ -118,6 +148,44 @@ def test_nnp_charge_spin():
     ens = Ensemble([s], dtype=DTYPE, nnp_model=force)
     ens.set_positions(xyz)
     assert torch.allclose(ens.forces, -2.0 * xyz, atol=1e-12), "no q/s: forces"
+
+
+def test_nnp_spin_and_charge_forwarding():
+    items = _items(3)
+    systems = [s for s, _ in items]
+    xyz = torch.cat([x for _, x in items])
+    tol = dict(rtol=1e-12, atol=1e-12)
+
+    # Spins alone: only s is forwarded and only systems with nonzero s change
+    mock = _ChargeSpinModel()
+    ref_mock = _ChargeSpinModel()
+    ref = _default_ensemble(items, ref_mock)
+    sp = [0.0, 1.5, 0.0]
+    ens = _default_ensemble(items, mock, nnp_spins=sp)
+    assert mock.last_q is None
+    assert torch.allclose(mock.last_s, torch.tensor(sp, dtype=DTYPE), **tol)
+    changed = (ens.energy - ref.energy).abs() > 1e-10
+    assert changed.tolist() == [False, True, False], f"spin of system 1: changed {changed.tolist()}"
+    sl, sl_ref = ens.split_by_system(ens.forces), ref.split_by_system(ref.forces)
+    assert torch.allclose(sl[0], sl_ref[0], **tol)
+    assert torch.allclose(sl[2], sl_ref[2], **tol)
+    assert (sl[1] - sl_ref[1]).abs().max() > 1e-10
+
+    # Both q and s forwarded accurately (matches manual TorchMDNetForce)
+    q = [-1.0, 2.0, 0.5]
+    sp2 = [0.5, 0.0, 1.0]
+    mock_both = _ChargeSpinModel()
+    ens_both = _default_ensemble(items, mock_both, nnp_charges=q, nnp_spins=sp2)
+    assert torch.allclose(mock_both.last_q, torch.tensor(q, dtype=DTYPE), **tol)
+    assert torch.allclose(mock_both.last_s, torch.tensor(sp2, dtype=DTYPE), **tol)
+
+    manual_mock = _ChargeSpinModel()
+    force = TorchMDNetForce(manual_mock, _z(systems), _batch(systems), dtype=DTYPE,
+                            charges=q, spins=sp2)
+    ens_manual = Ensemble(systems, dtype=DTYPE, nnp_model=force)
+    ens_manual.set_positions(xyz)
+    assert torch.allclose(ens_both.energy, ens_manual.energy, **tol)
+    assert torch.allclose(ens_both.forces, ens_manual.forces, **tol)
 
 
 if __name__ == "__main__":

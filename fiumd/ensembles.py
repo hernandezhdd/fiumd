@@ -40,6 +40,18 @@ class Ensemble(nn.Module):
         Device to allocate all tensors on (default: "cpu").
     dtype : torch.dtype, optional
         Floating-point precision for numerical tensors (default: torch.float32).
+    nnp_model : nn.Module or Force, optional
+        Optional TorchMD-Net model (wrapped automatically in `TorchMDNetForce`)
+        or a prebuilt `Force` instance (e.g., `TorchMDNetForce` or `ExternalNNPForce`).
+    nnp_embeddings : array-like or torch.Tensor, optional
+        1-D integer bead/atomic embedding IDs of length `total_atoms`. Required
+        when passing a raw TorchMD-Net model as `nnp_model`.
+    nnp_charges : array-like or torch.Tensor, optional
+        Per-system total molecular charges `q`, shape `(nsystems,)`, forwarded to
+        `TorchMDNetForce(charges=...)`. Distinct from per-atom `Parameters.charges`.
+    nnp_spins : array-like or torch.Tensor, optional
+        Per-system total spins `s`, shape `(nsystems,)`, forwarded to
+        `TorchMDNetForce(spins=...)`.
 
     Attributes:
     -----------
@@ -417,35 +429,40 @@ class Ensemble(nn.Module):
 
             force_modules_list.append(force_module)
 
-        if self.nnp_model is not None:
-            if isinstance(self.nnp_model, fiumd.forces.Force):
-
-                if self.nnp_charges is not None or self.nnp_spins is not None:
-                    raise ValueError( "nnp_charges/nnp_spins apply only when nnp_model is a TorchMD-Net model; "
-                    "for a prebuilt Force, pass them to TorchMDNetForce(charges=, spins=).")
-                
-                force_module = self.nnp_model
-                if isinstance(force_module, fiumd.forces.ExternalNNPForce):
-                    force_module._bind(device=self.device, dtype=self.dtype)
-                force_modules_list.append(force_module)
-            else:
-                if self.nnp_embeddings is None:
-                    raise ValueError(
-                        "nnp_embeddings is required when passing a TorchMD-Net model to Ensemble. "
-                        "For a custom PyTorch potential taking (pos, batch, box), wrap it in "
-                        "fiumd.forces.ExternalNNPForce(model)."
-                    )
-                force_module = fiumd.forces.TorchMDNetForce(
-                    model=self.nnp_model,
-                    embeddings=self.nnp_embeddings,
-                    batch=self.atom_to_system,
-                    dtype=self.dtype,
-                    device=self.device,
-                    box=self._box_vectors,
-                    charges= self.nnp_charges,
-                    spins = self.nnp_spins,
+        if self.nnp_model is None:
+            if self.nnp_charges is not None or self.nnp_spins is not None:
+                raise ValueError(
+                    "nnp_charges/nnp_spins require nnp_model to be set to a TorchMD-Net model."
                 )
-                force_modules_list.append(force_module)
+        elif isinstance(self.nnp_model, fiumd.forces.Force):
+            if self.nnp_charges is not None or self.nnp_spins is not None:
+                raise ValueError(
+                    "nnp_charges/nnp_spins apply only when nnp_model is a TorchMD-Net model; "
+                    "for a prebuilt Force, pass them to TorchMDNetForce(charges=, spins=)."
+                )
+
+            force_module = self.nnp_model
+            if isinstance(force_module, fiumd.forces.ExternalNNPForce):
+                force_module._bind(device=self.device, dtype=self.dtype)
+            force_modules_list.append(force_module)
+        else:
+            if self.nnp_embeddings is None:
+                raise ValueError(
+                    "nnp_embeddings is required when passing a TorchMD-Net model to Ensemble. "
+                    "For a custom PyTorch potential taking (pos, batch, box), wrap it in "
+                    "fiumd.forces.ExternalNNPForce(model)."
+                )
+            force_module = fiumd.forces.TorchMDNetForce(
+                model=self.nnp_model,
+                embeddings=self.nnp_embeddings,
+                batch=self.atom_to_system,
+                dtype=self.dtype,
+                device=self.device,
+                box=self._box_vectors,
+                charges=self.nnp_charges,
+                spins=self.nnp_spins,
+            )
+            force_modules_list.append(force_module)
 
         return force_modules_list
 
