@@ -6,8 +6,10 @@ import fiumd.utils
 
 class Force(nn.Module):
     """
-    Abstract base class for a force term (bond, angle, torsion, etc).
-    Each subclass must implement the compute() method.
+    Abstract base class for a force term (bond, angle, torsion, nonbonded pair,
+    NNP, etc.). Each subclass must implement ``forward()``; topology and pair
+    forces registered via ``System(force_terms=...)`` must also implement
+    ``build_params(cls, system)``.
     """
     registry = {}
     # True for forces that read the ensemble's all-pairs geometry (pairs_distances,
@@ -21,10 +23,70 @@ class Force(nn.Module):
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         Force.registry[cls.__name__] = cls
-        
+
     @classmethod
-    def build_params(cls, pairs, system, **kwargs):
-        raise NotImplementedError("Subclasses must implement build_params()")
+    def build_params(cls, system: fiumd.systems.System) -> dict:
+        raise NotImplementedError("Subclasses must implement build_params(system)")
+
+    @classmethod
+    def prepare_kwarg_params(cls, ensemble, force_name: str, *, exclude_keys=()) -> dict:
+        """
+        Assemble batched ``kwarg_params`` for this force from per-system
+        ``system.params_by_force[force_name]`` dictionaries.
+
+        Default behavior:
+        - Keys in ``exclude_keys`` are skipped (subclasses can handle
+          non-concatenable structures such as per-system type-pair matrices).
+        - ``"cutoff"`` (or per-system ``system.cutoff`` when ``cls.uses_pair_list``
+          is True) is expanded to shape ``(n_terms,)`` via ``term_to_system``, or
+          ``None`` if no active system sets a cutoff.
+        - For topology-indexed forces (``not cls.uses_pair_list``), ``"params"``
+          is gathered via ``map[:, 1]`` when ``"map"`` is also present, supporting
+          deduplicated parameter tables (bonds, angles, dihedrals, impropers).
+        - Remaining keys are concatenated along ``dim=0`` across active systems
+          and moved to ``ensemble.device`` (and ``ensemble.dtype`` if floating).
+        """
+        excluded = set(exclude_keys)
+        param_keys = list(ensemble._param_names_by_force[force_name])
+        force_systems = [s for s in ensemble.systems if force_name in s.params_by_force]
+        term_to_system = ensemble.term_to_system_by_force[force_name]
+
+        kwarg_params = {}
+        for key in param_keys:
+            if key in excluded or key == "cutoff":
+                continue
+            if key == "params" and not cls.uses_pair_list and "map" in param_keys:
+                key_list = [
+                    s.params_by_force[force_name]["params"][
+                        s.params_by_force[force_name]["map"][:, 1]
+                    ]
+                    for s in force_systems
+                ]
+            else:
+                key_list = [s.params_by_force[force_name][key] for s in force_systems]
+            cat_tensor = torch.cat(key_list, dim=0)
+            if cat_tensor.is_floating_point():
+                kwarg_params[key] = cat_tensor.to(device=ensemble.device, dtype=ensemble.dtype)
+            else:
+                kwarg_params[key] = cat_tensor.to(device=ensemble.device)
+
+        if ("cutoff" in param_keys or cls.uses_pair_list) and "cutoff" not in excluded:
+            sys_cutoffs = [
+                s.params_by_force[force_name].get("cutoff", getattr(s, "cutoff", None))
+                if force_name in s.params_by_force else None
+                for s in ensemble.systems
+            ]
+            if any(c is not None for c in sys_cutoffs):
+                cutoff_per_sys = torch.tensor(
+                    [float(c) if c is not None else float("inf") for c in sys_cutoffs],
+                    device=ensemble.device,
+                    dtype=ensemble.dtype,
+                )
+                kwarg_params["cutoff"] = cutoff_per_sys[term_to_system]
+            else:
+                kwarg_params["cutoff"] = None
+
+        return kwarg_params
 
     def forward(self, ensemble, inplace=True):
         """
@@ -34,15 +96,17 @@ class Force(nn.Module):
         ----------
         ensemble : Ensemble
             An ensemble object containing current positions and precomputed quantities.
+        inplace : bool, optional
+            If True, accumulate into ``ensemble.energy`` and ``ensemble.forces``
+            and return ``None``. If False, return ``(energy, forces)``.
 
         Returns
         -------
-        energy : torch.Tensor
-            Scalar or (n_terms,) energy tensor.
-        forces : torch.Tensor
-            Tensor of shape (n_atoms, 3) with forces to apply.
+        None or tuple[torch.Tensor, torch.Tensor]
+            ``None`` if ``inplace=True``; otherwise ``(energy, forces)`` with
+            shapes ``(nsystems,)`` and ``(total_atoms, 3)``.
         """
-        raise NotImplementedError("Subclasses must implement compute()")
+        raise NotImplementedError("Subclasses must implement forward()")
 
 def _require_params(system, force_name, params, param_term, topology_attr=None):
     """
@@ -246,7 +310,7 @@ class RepulsionCGForce(Force):
         if "coef" not in kwarg_params:
             raise ValueError(
                 "RepulsionCGForce requires a per-pair 'coef' tensor in kwarg_params "
-                "(see fiumd.ensembles.build_repulsion_coefs)."
+                "(see fiumd.ensembles.lookup_pair_matrix / build_repulsion_coefs)."
             )
         if kwarg_params["coef"].shape != (self.term_to_pair.shape[0],):
             raise ValueError(
@@ -313,6 +377,15 @@ class RepulsionCGForce(Force):
         _, kwarg_params['B'] = system.params.get_AB()
         kwarg_params['cutoff'] = getattr(system, 'cutoff', None)
     
+        return kwarg_params
+
+    @classmethod
+    def prepare_kwarg_params(cls, ensemble, force_name: str, *, exclude_keys=()) -> dict:
+        excluded = set(exclude_keys) | {"B"}
+        kwarg_params = super().prepare_kwarg_params(
+            ensemble, force_name, exclude_keys=excluded
+        )
+        kwarg_params["coef"] = ensemble.lookup_pair_matrix(force_name, "B")
         return kwarg_params
     
     def forward(self, ensemble, inplace=True):
@@ -581,7 +654,7 @@ class DihedralForce(Force):
 
         self.global_atom_idx = nn.parameter.Buffer(global_atom_idx, persistent=True)
         self.term_to_system = nn.parameter.Buffer(term_to_system, persistent=True)
-        self.term_to_param_idx = nn.parameter.Buffer(term_to_param_idx, persistent=True)
+        self.term_to_param_idx = nn.parameter.Buffer(term_to_param_idx, persistent=True) if term_to_param_idx is not None else None
 
         self.k = nn.parameter.Buffer(kwarg_params['params'][:, 0], persistent=True)
         self.phi0 = nn.parameter.Buffer(kwarg_params['params'][:, 1], persistent=True)

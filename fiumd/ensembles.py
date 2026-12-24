@@ -9,11 +9,6 @@ import numpy as np
 from typing import Type
 import inspect
 
-# from fiumd.neighbours import NeighbourListBuilder
-# import fiumd.neighbours
-
-from torchmdnet.models.model import load_model
-
 class Ensemble(nn.Module):    
     """
     Batched molecular dynamics ensemble for simulating multiple molecular systems in parallel.
@@ -206,26 +201,29 @@ class Ensemble(nn.Module):
     def _check_cutoffs_vs_box(self, box=None):
         """
         Minimum image is only valid for interactions shorter than half the box.
-        For each periodic system: raise if the repulsion cutoff or the NNP cutoff
-        is larger than min(box)/2; warn if pairwise repulsion has no cutoff.
+        For each periodic system: raise if any pair-list force cutoff or the NNP
+        cutoff is larger than min(box)/2; warn if a pair-list force has no cutoff.
         """
         if box is None:
             box = self.box
+        registry = fiumd.forces.Force.registry
         nnp_cutoff = _nnp_cutoff(self.nnp_model)
-        no_cutoff = []
+        no_cutoff_by_force: dict[str, list[int]] = {}
         for k, (s, periodic) in enumerate(zip(self.systems, self._periodic_flags)):
             if not periodic:
                 continue
             half_box = float(box[k].min()) / 2
-            if "RepulsionCGForce" in s.params_by_force:
-                c = s.params_by_force["RepulsionCGForce"].get("cutoff", s.cutoff)
+            for force_name, params in s.params_by_force.items():
+                if not registry[force_name].uses_pair_list:
+                    continue
+                c = params.get("cutoff", s.cutoff)
                 if c is None:
-                    no_cutoff.append(k)
+                    no_cutoff_by_force.setdefault(force_name, []).append(k)
                 elif float(c) > half_box:
                     raise ValueError(
-                        f"System {k} ({s!r}): repulsion cutoff {float(c):g} Å is larger than half "
-                        f"the smallest box side ({half_box:g} Å). Use a cutoff <= {half_box:g} Å "
-                        f"or a larger box."
+                        f"System {k} ({s!r}): {force_name} cutoff {float(c):g} Å is larger than "
+                        f"half the smallest box side ({half_box:g} Å). Use a cutoff <= "
+                        f"{half_box:g} Å or a larger box."
                     )
             if nnp_cutoff is not None and nnp_cutoff > half_box:
                 raise ValueError(
@@ -233,9 +231,9 @@ class Ensemble(nn.Module):
                     f"the smallest box side ({half_box:g} Å). Use a box with all sides >= "
                     f"{2 * nnp_cutoff:g} Å, or box=None for an isolated molecule."
                 )
-        if no_cutoff:
+        for force_name, sys_idxs in no_cutoff_by_force.items():
             warnings.warn(
-                f"Periodic systems {no_cutoff} have RepulsionCGForce without a cutoff: each "
+                f"Periodic systems {sys_idxs} have {force_name} without a cutoff: each "
                 f"pair only interacts through its nearest periodic image (a cube-shaped "
                 f"truncation), and the pair force reverses direction when the distance crosses "
                 f"half the box. Set a cutoff <= min(box)/2, or use box=None for an isolated "
@@ -289,132 +287,129 @@ class Ensemble(nn.Module):
         self.global_pair_idx, self.pair_to_system = local_to_global_idxs(
             all_pairs_by_system, self.natoms_per_system, device=device
         )
+        pair_list_forces = []
         for force_name in self._force_terms:
-            if force_name == "RepulsionCGForce":
+            if registry[force_name].uses_pair_list:
+                pair_list_forces.append(force_name)
                 continue
 
             # Systems without this force contribute zero terms (empty tensors), so
             # list positions still match system indices in local_to_global_idxs.
             ref = next(s.params_by_force[force_name] for s in self.systems
                        if force_name in s.params_by_force)
-            n_body = ref['idx'].shape[1]
+            if ref["idx"].ndim != 2:
+                raise ValueError(
+                    f"{force_name}: 'idx' must be a 2-D tensor of shape (n_terms, n_body), "
+                    f"got shape {tuple(ref['idx'].shape)}."
+                )
+            n_body = ref["idx"].shape[1]
+            has_map = "map" in ref
+            has_params = "params" in ref
             local_idxs, local_param_idxs = [], []
             for s in self.systems:
                 if force_name in s.params_by_force:
-                    local_map = s.params_by_force[force_name]['map']
-                    local_idxs.append(s.params_by_force[force_name]['idx'][local_map[:, 0]])
-                    local_param_idxs.append(local_map[:, 1])
+                    p = s.params_by_force[force_name]
+                    if has_map:
+                        local_map = p["map"]
+                        local_idxs.append(p["idx"][local_map[:, 0]])
+                        local_param_idxs.append(local_map[:, 1])
+                    else:
+                        local_idxs.append(p["idx"])
                 else:
                     local_idxs.append(torch.empty((0, n_body), dtype=torch.long))
-                    local_param_idxs.append(torch.empty((0,), dtype=torch.long))
+                    if has_map:
+                        local_param_idxs.append(torch.empty((0,), dtype=torch.long))
 
             global_atom_idx, term_to_system = local_to_global_idxs(
                 local_idxs, self.natoms_per_system, device=device
             )
 
-            # Bonded terms compute their own bond vectors from positions
+            # Bonded/topology terms compute their own vectors from positions
             # (in the order of global_atom_idx), so they are not mapped onto the
             # pair list (no term_to_pair). Only pairwise nonbonded forces use it.
             self.term_to_pair_by_force[force_name] = None
             self.global_atom_idx_by_force[force_name] = global_atom_idx
             self.term_to_system_by_force[force_name] = term_to_system
-            self.term_to_param_idx_by_force[force_name] = None
 
-            if force_name == "DihedralForce":
+            if has_map and has_params:
                 nparams_per_system = torch.tensor(
-                    [s.params_by_force[force_name]['params'].shape[0]
+                    [s.params_by_force[force_name]["params"].shape[0]
                      if force_name in s.params_by_force else 0
                      for s in self.systems],
                     device=self.device,
                     dtype=torch.long,
                 )
-
-                term_to_param_idx, param_to_system = local_to_global_idxs(
+                term_to_param_idx, _ = local_to_global_idxs(
                     local_param_idxs, nparams_per_system, device=device
                 )
                 self.term_to_param_idx_by_force[force_name] = term_to_param_idx
+            else:
+                self.term_to_param_idx_by_force[force_name] = None
 
-        if "RepulsionCGForce" not in self._force_terms:
+        if not pair_list_forces:
             return
 
-        # RepulsionCGForce = all intra-system pairs minus each system's exclusions,
-        # only for the systems that have RepulsionCGForce. Exclusions come from
-        # System.exclusion_pairs() (topology based, independent of BondForce).
-        has_rep = ["RepulsionCGForce" in s.params_by_force for s in self.systems]
-        rep_systems = torch.tensor(
-            [k for k, h in enumerate(has_rep) if h], dtype=torch.long, device=device,
-        )
-        repulsion_mask = torch.isin(self.pair_to_system, rep_systems)
-
+        # Pair-list forces act on all intra-system pairs minus each system's
+        # exclusions (System.exclusion_pairs(), topology based, independent of
+        # BondForce), restricted to the systems where each force is active.
+        any_pair_force = [
+            any(f in s.params_by_force for f in pair_list_forces)
+            for s in self.systems
+        ]
         local_exclusions = [
-            s.exclusion_pairs() if h else torch.empty((0, 2), dtype=torch.long)
-            for s, h in zip(self.systems, has_rep)
+            s.exclusion_pairs() if has_pf else torch.empty((0, 2), dtype=torch.long)
+            for s, has_pf in zip(self.systems, any_pair_force)
         ]
         for k, (s, excl) in enumerate(zip(self.systems, local_exclusions)):
             _check_local_pairs(excl, s.natoms, f"System {k} ({s!r}) exclusion pairs")
-        global_exclusions, _ = local_to_global_idxs(local_exclusions, self.natoms_per_system, device=device)
+        global_exclusions, _ = local_to_global_idxs(
+            local_exclusions, self.natoms_per_system, device=device
+        )
+        non_excluded_mask = torch.ones(
+            self.global_pair_idx.shape[0], dtype=torch.bool, device=device
+        )
         if global_exclusions.shape[0] > 0:
-            excluded_pairs = match_pair_indices(self.global_pair_idx, global_exclusions, self.total_atoms)
-            repulsion_mask[excluded_pairs] = False
+            excluded_pairs = match_pair_indices(
+                self.global_pair_idx, global_exclusions, self.total_atoms
+            )
+            non_excluded_mask[excluded_pairs] = False
 
-        repulsion_pair_idx = torch.nonzero(repulsion_mask, as_tuple=True)[0]
+        for force_name in pair_list_forces:
+            active_systems = torch.tensor(
+                [k for k, s in enumerate(self.systems) if force_name in s.params_by_force],
+                dtype=torch.long,
+                device=device,
+            )
+            pair_mask = torch.isin(self.pair_to_system, active_systems) & non_excluded_mask
+            force_pair_idx = torch.nonzero(pair_mask, as_tuple=True)[0]
 
-        self.term_to_pair_by_force["RepulsionCGForce"] = repulsion_pair_idx
-        self.global_atom_idx_by_force["RepulsionCGForce"] = self.global_pair_idx[repulsion_pair_idx]
-        self.term_to_system_by_force["RepulsionCGForce"] = self.pair_to_system[repulsion_pair_idx]
-        self.term_to_param_idx_by_force["RepulsionCGForce"] = None
+            self.term_to_pair_by_force[force_name] = force_pair_idx
+            self.global_atom_idx_by_force[force_name] = self.global_pair_idx[force_pair_idx]
+            self.term_to_system_by_force[force_name] = self.pair_to_system[force_pair_idx]
+            self.term_to_param_idx_by_force[force_name] = None
+
+    def lookup_pair_matrix(self, force_name: str, matrix_key: str) -> torch.Tensor:
+        """
+        Look up per-pair coefficients for `force_name` from each system's
+        `(n_types, n_types)` matrix stored under `matrix_key`.
+        """
+        return lookup_pair_matrix(
+            systems=self.systems,
+            force_name=force_name,
+            matrix_key=matrix_key,
+            global_atom_idx=self.global_atom_idx_by_force[force_name],
+            term_to_system=self.term_to_system_by_force[force_name],
+            atom_offsets=self.atom_offsets,
+            device=self.device,
+            dtype=self.dtype,
+        )
 
     def _build_force_terms(self):
         force_modules_list = []
 
         for force_name in self._force_terms:
             force_cls = fiumd.forces.Force.registry[force_name]
-            # Only the systems that have this force contribute terms/parameters.
-            # They are kept in ensemble order, which matches the order of the
-            # terms built in _build_global_pairs_and_maps.
-            force_systems = [s for s in self.systems if force_name in s.params_by_force]
-
-            kwarg_params = {}
-            for key in self._param_names_by_force[force_name]:
-                if key == "B":
-                    kwarg_params["coef"] = build_repulsion_coefs(
-                        systems=self.systems,
-                        global_atom_idx=self.global_atom_idx_by_force[force_name],
-                        term_to_system=self.term_to_system_by_force[force_name],
-                        atom_offsets=self.atom_offsets,
-                        device=self.device,
-                        dtype=self.dtype,
-                    )
-                elif key == "cutoff":
-                    sys_cutoffs = [
-                        s.params_by_force.get(force_name, {}).get("cutoff", getattr(s, "cutoff", None))
-                        for s in self.systems
-                    ]
-                    if any(c is not None for c in sys_cutoffs):
-                        cutoff_per_sys = torch.tensor(
-                            [float(c) if c is not None else float("inf") for c in sys_cutoffs],
-                            device=self.device,
-                            dtype=self.dtype,
-                        )
-                        kwarg_params["cutoff"] = cutoff_per_sys[self.term_to_system_by_force[force_name]]
-                    else:
-                        kwarg_params["cutoff"] = None
-                elif key == "params" and force_name in ("BondForce", "DihedralForce"):
-                    key_list = [
-                        s.params_by_force[force_name]["params"][
-                            s.params_by_force[force_name]["map"][:, 1]
-                        ]
-                        for s in force_systems
-                    ]
-                    cat_tensor = torch.cat(key_list, dim=0)
-                    kwarg_params[key] = cat_tensor.to(device=self.device, dtype=self.dtype)
-                else:
-                    key_list = [s.params_by_force[force_name][key] for s in force_systems]
-                    cat_tensor = torch.cat(key_list, dim=0)
-                    if cat_tensor.is_floating_point():
-                        kwarg_params[key] = cat_tensor.to(device=self.device, dtype=self.dtype)
-                    else:
-                        kwarg_params[key] = cat_tensor.to(device=self.device)
+            kwarg_params = force_cls.prepare_kwarg_params(self, force_name)
 
             force_module = force_cls(
                 term_to_pair=self.term_to_pair_by_force[force_name],
@@ -876,8 +871,10 @@ def local_to_global_idxs(local_pair_lists, natoms_per_system, device="cpu"):
     return torch.cat(global_pair_idx, dim=0), torch.cat(pair_to_system, dim=0)
 
 
-def build_repulsion_coefs(
+def lookup_pair_matrix(
     systems: list,
+    force_name: str,
+    matrix_key: str,
     global_atom_idx: torch.Tensor,
     term_to_system: torch.Tensor,
     atom_offsets: torch.Tensor,
@@ -885,19 +882,24 @@ def build_repulsion_coefs(
     dtype=torch.float32,
 ) -> torch.Tensor:
     """
-    Build per-pair repulsion coefficients directly from each system's local B matrix
-    and local atom-type indices, preserving per-system parameter isolation and dtype.
+    Look up per-pair scalar coefficients from each system's local ``(n_types, n_types)``
+    matrix stored at ``system.params_by_force[force_name][matrix_key]`` and local
+    atom-type indices, preserving per-system parameter isolation and dtype.
 
     Parameters
     ----------
     systems : list of System
         The list of molecular systems in the ensemble.
+    force_name : str
+        Force key in ``system.params_by_force`` (e.g. ``"RepulsionCGForce"``).
+    matrix_key : str
+        Matrix key inside ``system.params_by_force[force_name]`` (e.g. ``"A"``, ``"B"``).
     global_atom_idx : torch.Tensor
-        Shape (n_repulsion_pairs, 2), global atom indices for each repulsion pair.
+        Shape ``(n_pairs, 2)``, global atom indices for each nonbonded pair.
     term_to_system : torch.Tensor
-        Shape (n_repulsion_pairs,), system index for each repulsion pair.
+        Shape ``(n_pairs,)``, system index for each nonbonded pair.
     atom_offsets : torch.Tensor
-        Shape (nsystems,), cumulative atom index offset per system.
+        Shape ``(nsystems,)``, cumulative atom index offset per system.
     device : str or torch.device
         Target device for the output coefficient tensor.
     dtype : torch.dtype
@@ -906,7 +908,7 @@ def build_repulsion_coefs(
     Returns
     -------
     coef : torch.Tensor
-        Shape (n_repulsion_pairs,), repulsion coefficient B_ij for each nonbonded pair.
+        Shape ``(n_pairs,)``, coefficient ``M[type_i, type_j]`` for each pair.
     """
     # NaN-initialised so that any pair not assigned below is immediately visible
     coef = torch.full((global_atom_idx.shape[0],), float("nan"), device=device, dtype=dtype)
@@ -916,9 +918,14 @@ def build_repulsion_coefs(
         if not torch.any(sys_mask):
             continue
 
+        if force_name not in system.params_by_force or matrix_key not in system.params_by_force[force_name]:
+            raise KeyError(
+                f"System {sys_idx}: missing pair matrix {matrix_key!r} for force {force_name!r}."
+            )
+
         local_pairs = global_atom_idx[sys_mask] - atom_offsets[sys_idx]
 
-        # Per-atom index into this system's B matrix. Must use the same type
+        # Per-atom index into this system's pair matrix. Must use the same type
         # ordering as system.params.get_AB().
         mapped = getattr(system.params, "mapped_atom_types", None)
         if mapped is not None:
@@ -930,8 +937,8 @@ def build_repulsion_coefs(
                 [local_type_to_idx[t] for t in local_types], device=device, dtype=torch.long
             )
 
-        B_local = torch.as_tensor(
-            system.params_by_force["RepulsionCGForce"]["B"], device=device, dtype=dtype
+        mat_local = torch.as_tensor(
+            system.params_by_force[force_name][matrix_key], device=device, dtype=dtype
         )
 
         if mapped_types.shape[0] != system.natoms:
@@ -939,18 +946,45 @@ def build_repulsion_coefs(
                 f"System {sys_idx}: got {mapped_types.shape[0]} atom-type indices "
                 f"for {system.natoms} atoms."
             )
-        if B_local.ndim != 2 or B_local.shape[0] != B_local.shape[1] \
-                or B_local.shape[0] <= int(mapped_types.max()):
+        if mat_local.ndim != 2 or mat_local.shape[0] != mat_local.shape[1] \
+                or mat_local.shape[0] <= int(mapped_types.max()):
             raise ValueError(
-                f"System {sys_idx}: B matrix of shape {tuple(B_local.shape)} is inconsistent "
-                f"with atom-type indices (max index {int(mapped_types.max())})."
+                f"System {sys_idx}: {matrix_key!r} matrix of shape {tuple(mat_local.shape)} is "
+                f"inconsistent with atom-type indices (max index {int(mapped_types.max())})."
             )
 
         type_i = mapped_types[local_pairs[:, 0]]
         type_j = mapped_types[local_pairs[:, 1]]
-        coef[sys_mask] = B_local[type_i, type_j]
+        coef[sys_mask] = mat_local[type_i, type_j]
 
     if torch.isnan(coef).any():
-        raise RuntimeError("build_repulsion_coefs: some repulsion pairs were not assigned a coefficient.")
+        raise RuntimeError(
+            f"lookup_pair_matrix({force_name!r}, {matrix_key!r}): "
+            f"some pairs were not assigned a finite coefficient."
+        )
 
     return coef
+
+
+def build_repulsion_coefs(
+    systems: list,
+    global_atom_idx: torch.Tensor,
+    term_to_system: torch.Tensor,
+    atom_offsets: torch.Tensor,
+    device="cpu",
+    dtype=torch.float32,
+) -> torch.Tensor:
+    """
+    Build per-pair repulsion coefficients directly from each system's local B matrix.
+    Thin backward-compatible wrapper around :func:`lookup_pair_matrix`.
+    """
+    return lookup_pair_matrix(
+        systems=systems,
+        force_name="RepulsionCGForce",
+        matrix_key="B",
+        global_atom_idx=global_atom_idx,
+        term_to_system=term_to_system,
+        atom_offsets=atom_offsets,
+        device=device,
+        dtype=dtype,
+    )
