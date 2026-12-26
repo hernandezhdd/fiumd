@@ -13,7 +13,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from heterogeneous_ensemble import (REPO_ROOT, PRECISIONS,NNP_CHOICES, DEFAULT_NNP, parse_composition, parse_temps, load_molecules,
-                                        make_initial_state, build_fiumd, build_torchmd, load_nnp, split_by_system, nnp_info)
+                                        make_initial_state, build_fiumd, build_torchmd, load_nnp, split_by_system, nnp_info, set_numerics, runtime_info)
 
 # Box side per species in Å. 'data' keeps the box of each psf/xtc
 BOXES = {
@@ -258,6 +258,7 @@ def write_config(args, outdir):
 
     config = dict(vars(args))
     config.update(nnp_info(args))
+    config.update(runtime_info())
     config['dt_per_species'] = DT
     config['threshold'] = THRESHOLD
     config['box_sides'] = {b: BOXES[b] for b in args.boxes}
@@ -288,6 +289,7 @@ if __name__ == '__main__':
     p.add_argument('--outdir', default=str(REPO_ROOT / 'results' / 'v0.2' / 'a2_nve'))
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     args = p.parse_args()
+    set_numerics(deterministic=True)
 
     dtype = PRECISIONS[args.precision]
     composition = parse_composition(args.composition)

@@ -12,6 +12,7 @@ from collections import Counter
 import os
 import signal 
 import hashlib
+from importlib import metadata
 #ROOTS AND PARAMETERS 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -741,12 +742,43 @@ def nnp_info(args):
     return dict (nnp_checkpoint = str (path),
                  nnp_md5 = hashlib.md5(path.read_bytes()).hexdigest()) 
 
+def set_numerics(deterministic=False):
+    '''
+    Turns TF32 off. With deterministic=True, torch also uses deterministic operations.
+    '''
+
+    torch.backends.cuda.matmul.allow_tf32 = False 
+    torch.backends.cudnn.allow_tf32 = False
+
+    if deterministic == True:
+        os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
+        torch.use_deterministic_algorithms(True, warn_only = True)
+
+def runtime_info():
+    '''
+    Numerical settings and package versions for config.json
+    '''
+    info = dict(tf32_matmul= torch.backends.cuda.matmul.allow_tf32,
+                tf32_cudnn = torch.backends.cudnn.allow_tf32, 
+                deterministic = torch.are_deterministic_algorithms_enabled())
+
+    for package in ('torchmd', 'torchmd-net', 'moleculekit'):
+        
+        try:
+            version = metadata.version(package)
+        except metadata.PackageNotFoundError:
+            version = None
+        info[package.replace('-','')+ '_version'] = version
+
+    return info
+
 def write_config (args, run_dir):
     import subprocess
     import fiumd
 
     config = dict (vars(args))
     config.update(nnp_info(args))
+    config.update(runtime_info())
     config['torch_version'] = torch.__version__
     config['gpu'] = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
     config['fiumd_commit'] = subprocess.run(['git', '-C', str(Path(fiumd.__file__).parent), 'rev-parse', 'HEAD'],
@@ -792,6 +824,7 @@ if __name__ == "__main__":
 
 
     args = p.parse_args()
+    set_numerics()
     signal.signal(signal.SIGTERM,stop_on_sigterm)
 
     seed = args.seed 
