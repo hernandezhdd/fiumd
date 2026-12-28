@@ -18,7 +18,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from heterogeneous_ensemble import (REPO_ROOT, PRECISIONS, NNP_CHOICES, DEFAULT_NNP, parse_composition, load_molecules,
-                                        build_fiumd, build_torchmd, load_nnp, split_by_system, nnp_info)
+                                        build_fiumd, build_torchmd, load_nnp, split_by_system, nnp_info, set_numerics, runtime_info)
 
 # Box side per species in Å. 'data' keeps the box of each psf/xtc
 BOXES = {
@@ -28,8 +28,8 @@ BOXES = {
 }
 
 # Relative force error of the worst system, report targets
-TARGETS = {'priors': 1e-14, 'nnp': 1e-6, 'priors_E': 1e-14, 'nnp_E':1e-6}
-
+TARGETS = {'float64': {'priors': 1e-14, 'nnp': 1e-12, 'priors_E': 1e-14, 'nnp_E': 1e-12},
+           'float32': {'priors': 1e-6, 'nnp': 1e-5, 'priors_E': 1e-6, 'nnp_E': 1e-5}}
 # The limit is max(target, NOISE_FACTOR * repeat): below the repeat noise nothing can be told apart
 NOISE_FACTOR = 10
 
@@ -195,13 +195,13 @@ def run_box_set(box_set, commons, composition, pos, models, rng, device, dtype):
     return rows, perm, moved
 
 
-def print_table(box_set, rows, composition, moved):
+def print_table(box_set, rows, composition, moved, targets):
     '''
     Prints the table and returns the number of failures and its rows for fuerzas.csv
     '''
     floor = {term: max(e for name, t, errs, _ in rows if t == term and name.startswith('repeat')
-                       for e in errs.values()) for term in TARGETS}
-    limit = {term: max(TARGETS[term], NOISE_FACTOR * floor[term]) for term in TARGETS}
+                       for e in errs.values()) for term in targets}
+    limit = {term: max(targets[term], NOISE_FACTOR * floor[term]) for term in targets}
 
     sides = 'psf/xtc' if BOXES[box_set] is None else ', '.join(f'{k} {v}' for k, v in BOXES[box_set].items())
     species = list(dict.fromkeys(composition))
@@ -249,7 +249,8 @@ def write_config(args, outdir):
 
     config = dict(vars(args))
     config.update(nnp_info(args))
-    config['targets'] = TARGETS
+    config.update(runtime_info())
+    config['targets'] = TARGETS[args.precision]
     config['noise_factor'] = NOISE_FACTOR
     config['position_noise'] = POSITION_NOISE
     config['box_sides'] = {b: BOXES[b] for b in args.boxes}
@@ -282,6 +283,7 @@ if __name__ == '__main__':
     p.add_argument('--outdir', default=str(REPO_ROOT / 'results' / 'v0.2' / 'a2_forces'))
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     args = p.parse_args()
+    set_numerics(deterministic=True)
 
     dtype = PRECISIONS[args.precision]
     composition = parse_composition(args.composition)
@@ -313,7 +315,7 @@ if __name__ == '__main__':
     records = []
     for box_set in args.boxes:
         rows, perm, moved = run_box_set(box_set, commons, composition, pos, models, rng, args.device, dtype)
-        n, recs = print_table(box_set, rows, composition, moved)
+        n, recs = print_table(box_set, rows, composition, moved, TARGETS[args.precision])
         failed += n
         records += recs
 

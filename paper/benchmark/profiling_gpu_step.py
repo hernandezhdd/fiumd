@@ -54,7 +54,7 @@ from torch.autograd import DeviceType
 from torch.profiler import ProfilerActivity, profile, record_function, schedule
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from heterogeneous_ensemble import REPO_ROOT, PRECISIONS, NNP_CHOICES, DEFAULT_NNP, load_molecules, load_nnp, nnp_info
+from heterogeneous_ensemble import REPO_ROOT, PRECISIONS, NNP_CHOICES, DEFAULT_NNP, load_molecules, load_nnp, nnp_info, set_numerics, runtime_info
 from bench_heterogeneous_ensemble import (SPECIES, DT, GAMMA, TEMP, het_composition, initial_state, species_state,
                                           fiumd_engine, time_full_steps)
 
@@ -261,6 +261,7 @@ def write_config(args, outdir):
 
     config = dict(vars(args))
     config.update(nnp_info(args))
+    config.update(runtime_info())
     config.update(dt_fs=DT, gamma=GAMMA, temp=TEMP)
     config['fiumd_commit'] = subprocess.run(['git', '-C', str(Path(fiumd.__file__).parent), 'rev-parse', 'HEAD'],
                                             capture_output=True, text=True).stdout.strip() or None
@@ -290,8 +291,10 @@ if __name__ == '__main__':
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     p.add_argument('--trace', action='store_true', help='save the trace of every measurement')
     p.add_argument('--check', action='store_true', help='M = 4 and a few steps, writes nothing')
-    args = p.parse_args()
 
+    args = p.parse_args()
+    set_numerics()
+    
     if args.check:
         args.M, args.nsteps, args.n_repeats, args.warmup, args.nsteps_prof, args.trace = [4], 5, 2, 2, 3, False
     if any(M <= 0 or M % 4 for M in args.M):

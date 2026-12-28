@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from heterogeneous_ensemble import (REPO_ROOT, PRECISIONS,NNP_CHOICES, DEFAULT_NNP, parse_composition, parse_temps, load_molecules,
                                     make_initial_state, molecule_state, build_fiumd, build_torchmd, load_nnp,
-                                    temperature_per_system, nnp_info)
+                                    temperature_per_system, nnp_info, set_numerics, runtime_info)
 
 SPECIES = ['cln', 'trp', 'bbl', 'lambda']
 MODES = ['het', 'fiumd_seq', 'torchmd_seq']
@@ -201,6 +201,7 @@ def write_config(args, outdir):
 
     config = dict(vars(args))
     config.update(nnp_info(args))
+    config.update(runtime_info())
     config.update(dt_fs=DT, gamma=GAMMA, temp=TEMP)
     config['fiumd_commit'] = subprocess.run(['git', '-C', str(Path(fiumd.__file__).parent), 'rev-parse', 'HEAD'],
                                             capture_output=True, text=True).stdout.strip() or None
@@ -226,8 +227,9 @@ if __name__ == '__main__':
     p.add_argument('--outdir', default=str(REPO_ROOT / 'results' / 'v0.2' / 'b1'))
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     p.add_argument('--check', action='store_true', help='M = 4, 10 pasos de cada modo, y sale')
-    args = p.parse_args()
 
+    args = p.parse_args()
+    set_numerics()
     if any(M % 4 for M in args.M):
         sys.exit(f'--M tiene que ser múltiplo de 4, got {args.M}')
 

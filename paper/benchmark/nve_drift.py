@@ -16,7 +16,7 @@ import torch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from heterogeneous_ensemble import (REPO_ROOT, PRECISIONS, NNP_CHOICES, DEFAULT_NNP, parse_composition, parse_temps, load_molecules, make_initial_state, build_fiumd, load_nnp, nnp_info)
+from heterogeneous_ensemble import (REPO_ROOT, PRECISIONS, NNP_CHOICES, DEFAULT_NNP, parse_composition, parse_temps, load_molecules, make_initial_state, build_fiumd, load_nnp, nnp_info, runtime_info, set_numerics)
 
 def kinetic_energy(ens):
     '''
@@ -70,6 +70,7 @@ def write_config(args, outdir):
 
     config = dict(vars(args))
     config.update(nnp_info(args))
+    config.update(runtime_info())
     config['fiumd_commit'] = subprocess.run(['git', '-C', str(Path(fiumd.__file__).parent), 'rev-parse', 'HEAD'],
                                             capture_output=True, text=True).stdout.strip() or None
     config['torch_version'] = torch.__version__
@@ -98,7 +99,7 @@ if __name__ == '__main__':
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
 
     args = p.parse_args()
-
+    set_numerics()
 
     for dt in args.dts:     
         for name, fs in (('--save_fs', args.save_fs), ('--ps', args.ps * 1000)):
