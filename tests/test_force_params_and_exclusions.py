@@ -380,5 +380,90 @@ def test_yaml_forcefield_uses_safe_load_and_get_14():
             raise AssertionError("expected yaml.YAMLError on unsafe YAML tag")
 
 
+def test_validation_and_edge_cases_across_api():
+    """Error handling for empty Ensemble, invalid cutoffs/shapes, unknown forces, Parameters/Parmed edge cases."""
+    from types import SimpleNamespace
+    from fiumd.ensembles import Ensemble
+    from fiumd.forcefields.ff_parmed import ParmedForcefield
+    from fiumd.forcefields.forcefield import ForceField
+    from fiumd.forces import ExternalNNPForce
+    from fiumd.parameters import Parameters
+    from fiumd.systems import System
+    from fiumd.wrapper import WrapperEnsemble
+
+    # 1. Empty Ensemble raises clear ValueError
+    _expect_value_error(lambda: Ensemble([]), "at least one System")
+
+    # 2. System.cutoff and ExternalNNPForce.cutoff reject NaN, inf, and bool
+    mol, xyz = chain(5, 20)
+    params = Parameters(None, mol, terms=[], precision=torch.float64)
+    for bad_cut in (float("nan"), float("inf"), float("-inf"), 0.0, -2.0):
+        _expect_value_error(
+            lambda c=bad_cut: System(mol, [], params, box=None, cutoff=c),
+            "finite and positive",
+        )
+        _expect_value_error(
+            lambda c=bad_cut: ExternalNNPForce(lambda p, b, box: p.sum(), cutoff=c),
+            "finite and positive",
+        )
+    for bad_bool in (True, False, torch.tensor(True)):
+        try:
+            System(mol, [], params, box=None, cutoff=bad_bool)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError(f"expected TypeError for System cutoff={bad_bool!r}")
+    try:
+        ExternalNNPForce(lambda p, b, box: p.sum(), cutoff=True)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("expected TypeError for ExternalNNPForce cutoff=True")
+
+    # 3. Unknown force term raises informative KeyError
+    try:
+        System(mol, ["NonExistentForce"], params, box=None)
+    except KeyError as e:
+        assert "Registered forces" in str(e)
+    else:
+        raise AssertionError("expected KeyError for unknown force term")
+
+    # 4. set_positions / set_velocities raise ValueError on shape mismatch; WrapperEnsemble checks length
+    s_ok, xyz_ok = make_system(5, 21, ["BondForce"], side=None)
+    ens = build_ensemble([(s_ok, xyz_ok)])
+    _expect_value_error(lambda: ens.set_positions(torch.zeros((3, 3), dtype=torch.float64)), "Expected shape")
+    _expect_value_error(lambda: ens.set_velocities(torch.zeros((3, 3), dtype=torch.float64)), "Expected shape")
+    _expect_value_error(lambda: WrapperEnsemble(ens)(wrapidx_per_system=[[0], [0]]), "wrapidx_per_system")
+
+    # 5. Parameters.get_parameters() skips absent terms by default and raises when explicitly missing
+    p_sub = s_ok.params  # built with Bonds, RepulsionCG, Dihedrals (no angles/impropers/1-4)
+    got = p_sub.get_parameters()
+    assert set(got.keys()) == {"charges", "lj", "bonds", "dihedrals"}
+    _expect_value_error(lambda: p_sub.get_parameters(include=["angles"]), "no 'angles'")
+    _expect_value_error(lambda: p_sub.get_parameters(include=["bogus"]), "Unknown parameter term")
+
+    # Parameters with mol.charge=None defaults cleanly to zeros; to_parmed works without 1-4 params
+    mol_no_q, _ = chain(5, 22)
+    mol_no_q.charge = None
+    mol_no_q.element[:] = "C"
+    p_no_q = Parameters(None, mol_no_q, terms=[], precision=torch.float64)
+    assert p_no_q.charges.shape == (5,) and torch.all(p_no_q.charges == 0.0)
+    _expect_value_error(lambda: p_no_q.to_parmed(mol_no_q), "nonbonded_params")
+    s_ok.molecule.element[:] = "C"
+    prm_out = p_sub.to_parmed(s_ok.molecule)
+    assert len(prm_out.dihedral_types) > 0
+
+    # 6. ForceField.create works as a staticmethod on an instance too; ParmedForcefield.get_14 raises RuntimeError
+    assert callable(ForceField().create)
+    fake_prm = SimpleNamespace(dihedral_types={}, atom_types={})
+    pf = ParmedForcefield(mol, fake_prm)
+    try:
+        pf.get_14("CAA", "CAA", "CAA", "CAA")
+    except RuntimeError as e:
+        assert "1-4 dihedral" in str(e)
+    else:
+        raise AssertionError("expected RuntimeError from ParmedForcefield.get_14")
+
+
 if __name__ == "__main__":
     run_tests(globals())

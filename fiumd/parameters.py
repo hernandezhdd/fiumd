@@ -134,9 +134,12 @@ class Parameters(nn.Module):
         self.atomtypes = mol.atomtype
 
         self.mapped_atom_types = torch.tensor(indexes, dtype=torch.long)
-        self.charges = torch.tensor(
-            np.asarray(mol.charge, dtype=np.float64), dtype=torch.float64
-        )
+        if mol.charge is None or len(mol.charge) == 0:
+            self.charges = torch.zeros(self.natoms, dtype=torch.float64)
+        else:
+            self.charges = torch.tensor(
+                np.asarray(mol.charge, dtype=np.float64), dtype=torch.float64
+            )
         has_masses = mol.masses is not None and len(mol.masses) > 0
         has_ff_prm = ff is not None and getattr(ff, "prm", None) is not None and np.all(mol.atomtype != "")
         if has_masses and np.all(np.asarray(mol.masses) == 0) and has_ff_prm:
@@ -356,28 +359,31 @@ class Parameters(nn.Module):
         return nonbonded_14
 
     def get_parameters(self, include=None, exclude=None):
-        terms = ["charges", "lj", "bonds", "angles", "dihedrals", "impropers", "1-4"]
-        if include is not None:
-            terms = include
+        term_sources = {
+            "charges": self.charges,
+            "lj": None if self.nonbonded_params is None else self.nonbonded_params["params"],
+            "bonds": None if self.bond_params is None else self.bond_params["params"],
+            "angles": None if self.angle_params is None else self.angle_params["params"],
+            "dihedrals": None if self.dihedral_params is None else self.dihedral_params["params"],
+            "impropers": None if self.improper_params is None else self.improper_params["params"],
+            "1-4": None if self.nonbonded_14_params is None else self.nonbonded_14_params["params"],
+        }
+        terms = list(term_sources.keys()) if include is None else list(include)
         if exclude is not None:
             terms = [term for term in terms if term not in exclude]
 
         params = {}
-        if "charges" in terms:
-            params["charges"] = self.charges
-        if "lj" in terms:
-            params["lj"] = self.nonbonded_params["params"]
-        if "bonds" in terms:
-            params["bonds"] = self.bond_params["params"]
-
-        if "angles" in terms:
-            params["angles"] = self.angle_params["params"]
-        if "dihedrals" in terms:
-            params["dihedrals"] = self.dihedral_params["params"]
-        if "impropers" in terms:
-            params["impropers"] = self.improper_params["params"]
-        if "1-4" in terms:
-            params["1-4"] = self.nonbonded_14_params["params"]
+        for term in terms:
+            if term not in term_sources:
+                raise ValueError(
+                    f"Unknown parameter term {term!r}. Valid terms: {list(term_sources.keys())}."
+                )
+            value = term_sources[term]
+            if value is None:
+                if include is not None:
+                    raise ValueError(f"Parameters has no {term!r} parameters.")
+                continue
+            params[term] = value
         return params
 
     def to_parmed(self, mol):
@@ -392,6 +398,9 @@ class Parameters(nn.Module):
             ImproperType,
             AtomType,
         )
+
+        if self.nonbonded_params is None:
+            raise ValueError("to_parmed requires nonbonded_params (LJ/RepulsionCG).")
 
         prm = ParameterSet()
         uqatomtypes = np.unique(self.atomtypes)
@@ -437,7 +446,7 @@ class Parameters(nn.Module):
                 key = tuple(self.atomtypes[angle_idx.cpu()])
                 atype = AngleType(
                     k=angle_params[p, 0],
-                    theteq=np.rad2deg(angle_params[p, 1].cpu()),
+                    theteq=np.rad2deg(float(angle_params[p, 1])),
                 )
                 prm.angle_types[key] = atype
                 prm.angle_types[tuple(list(key)[::-1])] = atype
@@ -457,19 +466,23 @@ class Parameters(nn.Module):
 
                 scnb = 2
                 scee = 1.2
-                idx14 = self.nonbonded_14_params["idx"].cpu().numpy()
-                dih14 = sorted([int(dih_quad[0]), int(dih_quad[3])])
-                idx = np.where(np.all(idx14 == np.array(dih14), axis=1))[0]
-                if len(idx):
-                    param14_idx = self.nonbonded_14_params["map"][idx[0], 1]
-                    nb_14_params = self.nonbonded_14_params["params"].detach().cpu()
-                    scnb = np.round(float(nb_14_params[param14_idx, 2]), 2)
-                    scee = np.round(float(nb_14_params[param14_idx, 3]), 2)
+                if (
+                    self.nonbonded_14_params is not None
+                    and self.nonbonded_14_params["idx"].numel() > 0
+                ):
+                    idx14 = self.nonbonded_14_params["idx"].cpu().numpy()
+                    dih14 = sorted([int(dih_quad[0]), int(dih_quad[3])])
+                    idx = np.where(np.all(idx14 == np.array(dih14), axis=1))[0]
+                    if len(idx):
+                        param14_idx = self.nonbonded_14_params["map"][idx[0], 1]
+                        nb_14_params = self.nonbonded_14_params["params"].detach().cpu()
+                        scnb = np.round(float(nb_14_params[param14_idx, 2]), 2)
+                        scee = np.round(float(nb_14_params[param14_idx, 3]), 2)
 
                 dtype = DihedralType(
                     phi_k=dih_param[i, 0],
                     per=dih_param[i, 2],
-                    phase=np.rad2deg(dih_param[i, 1]),
+                    phase=np.rad2deg(float(dih_param[i, 1])),
                     scee=scee,
                     scnb=scnb,
                 )
@@ -484,14 +497,14 @@ class Parameters(nn.Module):
                 per = impr_param[p, 2]
                 if per == 0:
                     dtype = ImproperType(
-                        psi_k=impr_param[p, 0], psi_eq=np.rad2deg(impr_param[p, 1])
+                        psi_k=impr_param[p, 0], psi_eq=np.rad2deg(float(impr_param[p, 1]))
                     )
                     prm.improper_types[key] = dtype
                 else:
                     dtype = DihedralType(
                         phi_k=impr_param[p, 0],
                         per=impr_param[p, 2],
-                        phase=np.rad2deg(impr_param[p, 1]),
+                        phase=np.rad2deg(float(impr_param[p, 1])),
                     )
                     prm.improper_periodic_types[key] = dtype
 

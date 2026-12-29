@@ -40,6 +40,12 @@ class WrapperEnsemble(nn.Module):
         wrapidx_per_system : list of list[int] or None
             Local atom indices (per system) of centering group (e.g. solute).
         """
+        if wrapidx_per_system is not None and len(wrapidx_per_system) != self.ensemble.nsystems:
+            raise ValueError(
+                f"wrapidx_per_system must have length {self.ensemble.nsystems}, "
+                f"got {len(wrapidx_per_system)}"
+            )
+
         pos = self.ensemble.positions
         box = self.ensemble.box
 

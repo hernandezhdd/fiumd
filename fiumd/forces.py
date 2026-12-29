@@ -477,6 +477,10 @@ class TorchMDNetForce(Force):
         self.box = nn.parameter.Buffer(
             box.detach().to(device=device, dtype=self.dtype)
         ) if box is not None else None
+        if batch.ndim != 1:
+            raise ValueError(
+                f"TorchMDNetForce batch must be 1-D, got shape {tuple(batch.shape)}."
+            )
         emb = torch.as_tensor(embeddings).detach()
         if emb.is_floating_point() or emb.dtype == torch.bool:
             raise TypeError(
@@ -594,9 +598,11 @@ class ExternalNNPForce(Force):
         if not callable(model):
             raise TypeError(f"model must be callable, got {type(model).__name__}")
         if cutoff is not None:
+            if isinstance(cutoff, bool):
+                raise TypeError("cutoff must be a float, int, or None, got bool")
             cutoff = float(cutoff)
-            if cutoff <= 0:
-                raise ValueError(f"cutoff must be positive, got {cutoff}")
+            if not (math.isfinite(cutoff) and cutoff > 0):
+                raise ValueError(f"cutoff must be finite and positive, got {cutoff}")
         self.dtype = dtype
         self.returns_forces = bool(returns_forces)
         self.cutoff_upper = cutoff

@@ -1,3 +1,4 @@
+import math
 import torch
 import torch.nn as nn
 # from fiumd.forces import Force
@@ -45,7 +46,11 @@ class System(nn.Module):
         super().__init__()
 
         if cutoff is not None:
+            if isinstance(cutoff, bool):
+                raise TypeError("cutoff must be a float, int, scalar Tensor, or None, got bool")
             if isinstance(cutoff, torch.Tensor):
+                if cutoff.dtype == torch.bool:
+                    raise TypeError("cutoff tensor must be numeric, not bool")
                 if cutoff.ndim != 0:
                     raise ValueError(f"System cutoff must be a scalar, got tensor of shape {tuple(cutoff.shape)}")
                 cutoff = float(cutoff.item())
@@ -53,8 +58,8 @@ class System(nn.Module):
                 cutoff = float(cutoff)
             else:
                 raise TypeError(f"cutoff must be a float, int, scalar Tensor, or None, got {type(cutoff)}")
-            if cutoff <= 0:
-                raise ValueError(f"cutoff must be positive, got {cutoff}")
+            if not (math.isfinite(cutoff) and cutoff > 0):
+                raise ValueError(f"cutoff must be finite and positive, got {cutoff}")
 
         if box is None:
             self.periodic = False
@@ -137,7 +142,11 @@ class System(nn.Module):
         params_by_force = {}
 
         for force_name in self.force_terms:
-
+            if force_name not in fiumd.forces.Force.registry:
+                raise KeyError(
+                    f"Unknown force term {force_name!r}. Registered forces: "
+                    f"{sorted(fiumd.forces.Force.registry)}."
+                )
             force_cls = fiumd.forces.Force.registry[force_name]
             # kwargs = self.params[force_name]
 

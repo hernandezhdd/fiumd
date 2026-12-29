@@ -1,3 +1,4 @@
+import math
 import warnings
 import torch
 import torch.nn as nn
@@ -115,6 +116,8 @@ class Ensemble(nn.Module):
                  nnp_model=None, nnp_embeddings=None, 
                  nnp_charges=None, nnp_spins=None):
         super().__init__()
+        if not systems:
+            raise ValueError("Ensemble requires at least one System.")
         self.device = torch.device(device)
         self.dtype = dtype
         self.systems = systems
@@ -285,12 +288,19 @@ class Ensemble(nn.Module):
                 c = params.get("cutoff", s.cutoff)
                 if c is None:
                     no_cutoff_by_force.setdefault(force_name, []).append(k)
-                elif float(c) > half_box:
-                    raise ValueError(
-                        f"System {k} ({s!r}): {force_name} cutoff {float(c):g} Å is larger than "
-                        f"half the smallest box side ({half_box:g} Å). Use a cutoff <= "
-                        f"{half_box:g} Å or a larger box."
-                    )
+                else:
+                    c_val = float(c)
+                    if not (math.isfinite(c_val) and c_val > 0):
+                        raise ValueError(
+                            f"System {k} ({s!r}): {force_name} cutoff must be finite and "
+                            f"positive, got {c_val}."
+                        )
+                    if c_val > half_box:
+                        raise ValueError(
+                            f"System {k} ({s!r}): {force_name} cutoff {c_val:g} Å is larger than "
+                            f"half the smallest box side ({half_box:g} Å). Use a cutoff <= "
+                            f"{half_box:g} Å or a larger box."
+                        )
             if nnp_cutoff is not None and nnp_cutoff > half_box:
                 raise ValueError(
                     f"System {k} ({s!r}): the NNP cutoff {nnp_cutoff:g} Å is larger than half "
@@ -594,8 +604,10 @@ class Ensemble(nn.Module):
             return results
         
     def set_positions(self, positions: torch.Tensor):
-        assert positions.shape == self.positions.shape, \
-            f"Expected shape {self.positions.shape}, got {positions.shape}"
+        if positions.shape != self.positions.shape:
+            raise ValueError(
+                f"Expected shape {tuple(self.positions.shape)}, got {tuple(positions.shape)}"
+            )
         self.positions.copy_(positions.detach().to(self.device, self.dtype))
         self.positions.requires_grad_(False)
         self._positions_set = True
@@ -605,8 +617,10 @@ class Ensemble(nn.Module):
         self.forces.requires_grad_(False)
 
     def set_velocities(self, velocities: torch.Tensor):
-        assert velocities.shape == self.velocities.shape, \
-            f"Expected shape {self.velocities.shape}, got {velocities.shape}"
+        if velocities.shape != self.velocities.shape:
+            raise ValueError(
+                f"Expected shape {tuple(self.velocities.shape)}, got {tuple(velocities.shape)}"
+            )
         self.velocities.copy_(velocities.detach().to(self.device, self.dtype))
         self.velocities.requires_grad_(False)
 
