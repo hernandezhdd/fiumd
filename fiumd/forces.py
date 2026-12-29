@@ -500,6 +500,14 @@ class TorchMDNetForce(Force):
             raise ValueError(f"TorchMDNetForce {name} must be finite.")
         return nn.parameter.Buffer(t)
 
+    def _apply(self, fn, recurse=True):
+        probe_device = self.embeddings.device
+        super()._apply(fn, recurse=recurse)
+        probe = fn(torch.empty(0, device=probe_device, dtype=self.dtype))
+        if probe.is_floating_point():
+            self.dtype = probe.dtype
+        return self
+
     def forward(self, ensemble, inplace=True):
         # Ensure positions require grad and match model dtype
         pos = ensemble.positions.detach().to(dtype=self.dtype).clone().requires_grad_(True)
@@ -593,6 +601,22 @@ class ExternalNNPForce(Force):
                 self.model = self.model.to(device=device, dtype=self.dtype)
             for p in self.model.parameters():
                 p.requires_grad_(False)
+
+    def _apply(self, fn, recurse=True):
+        probe_device = "cpu"
+        if isinstance(self.model, nn.Module):
+            first_tensor = next(
+                (t for t in (*self.model.parameters(), *self.model.buffers())),
+                None,
+            )
+            if first_tensor is not None:
+                probe_device = first_tensor.device
+        super()._apply(fn, recurse=recurse)
+        if self.dtype is not None:
+            probe = fn(torch.empty(0, device=probe_device, dtype=self.dtype))
+            if probe.is_floating_point():
+                self.dtype = probe.dtype
+        return self
 
     def forward(self, ensemble, inplace=True):
         model_dtype = self.dtype or ensemble.dtype

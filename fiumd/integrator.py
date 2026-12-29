@@ -106,8 +106,14 @@ class VelocityVerletIntegrator(Integrator):
         self._device = ensemble.device
         self._dtype = ensemble.dtype
 
-        self.set_dt(dt)
-
+        self._dt = nn.parameter.Buffer(
+            torch.empty((ensemble.nsystems,), device=self._device, dtype=self._dtype),
+            persistent=True,
+        )
+        self._dt_per_atom = nn.parameter.Buffer(
+            torch.empty((ensemble.total_atoms, 1), device=self._device, dtype=self._dtype),
+            persistent=False,
+        )
         self.dv = nn.parameter.Buffer(
             torch.empty_like(ensemble.velocities),
             persistent=False,
@@ -116,6 +122,14 @@ class VelocityVerletIntegrator(Integrator):
             torch.empty_like(ensemble.velocities),
             persistent=False,
         )
+
+        self.set_dt(dt)
+
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse=recurse)
+        self._device = self._dt.device
+        self._dtype = self._dt.dtype
+        return self
 
     def _system_parameter(self, value, name):
         return _as_system_parameter(
@@ -129,8 +143,9 @@ class VelocityVerletIntegrator(Integrator):
         dt = self._system_parameter(dt, "dt")
         _validate_positive_finite(dt, "dt")
 
-        self._dt = dt / TIMEFACTOR
-        self._dt_per_atom = self._expand_to_atoms(self._dt)
+        dt_int = dt / TIMEFACTOR
+        self._dt.copy_(dt_int)
+        self._dt_per_atom.copy_(self._expand_to_atoms(self._dt))
 
     def forward(self):
         """
@@ -203,17 +218,61 @@ class LangevinThermostat(nn.Module):
         self._device = ensemble.device
         self._dtype = ensemble.dtype
         self._generator = generator
+        self._initialized = False
 
-        # Preallocated noise buffer: shape (total_atoms, 3)
-        self._noise = torch.empty(
-            (ensemble.total_atoms, 3),
-            device=self._device,
-            dtype=self._dtype,
+        # Persistent per-system parameter buffers
+        self._gamma = nn.parameter.Buffer(
+            torch.empty((ensemble.nsystems,), device=self._device, dtype=self._dtype),
+            persistent=True,
+        )
+        self._temperature = nn.parameter.Buffer(
+            torch.empty((ensemble.nsystems,), device=self._device, dtype=self._dtype),
+            persistent=True,
+        )
+        self._dt = nn.parameter.Buffer(
+            torch.empty((ensemble.nsystems,), device=self._device, dtype=self._dtype),
+            persistent=True,
+        )
+
+        # Non-persistent derived and scratch buffers
+        self._gamma_per_atom = nn.parameter.Buffer(
+            torch.empty((ensemble.total_atoms, 1), device=self._device, dtype=self._dtype),
+            persistent=False,
+        )
+        self._temperature_per_atom = nn.parameter.Buffer(
+            torch.empty((ensemble.total_atoms, 1), device=self._device, dtype=self._dtype),
+            persistent=False,
+        )
+        self._dt_per_atom = nn.parameter.Buffer(
+            torch.empty((ensemble.total_atoms, 1), device=self._device, dtype=self._dtype),
+            persistent=False,
+        )
+        self._exp_factor = nn.parameter.Buffer(
+            torch.empty((ensemble.total_atoms, 1), device=self._device, dtype=self._dtype),
+            persistent=False,
+        )
+        self._noise_std = nn.parameter.Buffer(
+            torch.empty((ensemble.total_atoms, 1), device=self._device, dtype=self._dtype),
+            persistent=False,
+        )
+        self._noise = nn.parameter.Buffer(
+            torch.empty((ensemble.total_atoms, 3), device=self._device, dtype=self._dtype),
+            persistent=False,
         )
 
         self.set_gamma(gamma)
         self.set_temperature(temperature)
         self.set_dt(dt)
+        self._initialized = True
+        self._update_coefficients()
+
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse=recurse)
+        self._device = self._dt.device
+        self._dtype = self._dt.dtype
+        if self._initialized:
+            self._update_coefficients()
+        return self
 
     def _system_parameter(self, value, name):
         """Convert a scalar or per-system tensor to a tensor of shape (nsystems,)."""
@@ -231,24 +290,22 @@ class LangevinThermostat(nn.Module):
         _validate_nonnegative_finite(gamma, "gamma")
 
         # Convert from 1/ps to internal time units.
-        self._gamma = gamma / PICOSEC2TIMEU
+        self._gamma.copy_(gamma / PICOSEC2TIMEU)
+        self._gamma_per_atom.copy_(self._expand_to_atoms(self._gamma))
 
-        # Expand to per-atom values.
-        self._gamma_per_atom = self._expand_to_atoms(self._gamma)
-
-        self._update_coefficients()
+        if self._initialized:
+            self._update_coefficients()
 
     def set_temperature(self, temperature):
         """Set temperature(s) in Kelvin, scalar or per-system."""
         temperature = self._system_parameter(temperature, "temperature")
         _validate_nonnegative_finite(temperature, "temperature")
 
-        self._temperature = temperature
+        self._temperature.copy_(temperature)
+        self._temperature_per_atom.copy_(self._expand_to_atoms(self._temperature))
 
-        # Expand to per-atom values.
-        self._temperature_per_atom = self._expand_to_atoms(self._temperature)
-
-        self._update_coefficients()
+        if self._initialized:
+            self._update_coefficients()
 
     def set_dt(self, dt):
         """Set timestep(s) in fs, scalar or per-system."""
@@ -256,36 +313,25 @@ class LangevinThermostat(nn.Module):
         _validate_positive_finite(dt, "dt")
 
         # Convert from fs to internal time units.
-        self._dt = dt / TIMEFACTOR
+        self._dt.copy_(dt / TIMEFACTOR)
+        self._dt_per_atom.copy_(self._expand_to_atoms(self._dt))
 
-        # Expand to per-atom values.
-        self._dt_per_atom = self._expand_to_atoms(self._dt)
-
-        self._update_coefficients()
+        if self._initialized:
+            self._update_coefficients()
 
     def _update_coefficients(self):
-        """
-        Update all cached Langevin coefficients.
-
-        Does nothing until gamma, temperature, and dt have all
-        been initialized.
-        """
-        if not all(hasattr(self, attr) for attr in (
-            "_gamma_per_atom",
-            "_temperature_per_atom",
-            "_dt_per_atom",
-        )):
-            return
-
+        """Update cached Ornstein-Uhlenbeck decay and noise buffers in place."""
         # Exact Ornstein-Uhlenbeck propagation factor and noise std:
         #   v' = exp(-gamma * dt) * v + sqrt((1 - exp(-2 * gamma * dt)) * kB * T / m) * xi
-        self._exp_factor, self._noise_std = _compute_ou_coefficients(
+        exp_factor, noise_std = _compute_ou_coefficients(
             self._gamma_per_atom,
             self._dt_per_atom,
             self._temperature_per_atom,
             self.ensemble.masses,
             self.kB,
         )
+        self._exp_factor.copy_(exp_factor)
+        self._noise_std.copy_(noise_std)
 
     def forward(self):
         """
@@ -359,7 +405,43 @@ class BAOABLangevinIntegrator(Integrator):
         self._device = ensemble.device
         self._dtype = ensemble.dtype
         self._generator = generator
+        self._initialized = False
 
+        # Persistent per-system parameter buffers
+        self._gamma = nn.parameter.Buffer(
+            torch.empty((ensemble.nsystems,), device=self._device, dtype=self._dtype),
+            persistent=True,
+        )
+        self._temperature = nn.parameter.Buffer(
+            torch.empty((ensemble.nsystems,), device=self._device, dtype=self._dtype),
+            persistent=True,
+        )
+        self._dt = nn.parameter.Buffer(
+            torch.empty((ensemble.nsystems,), device=self._device, dtype=self._dtype),
+            persistent=True,
+        )
+
+        # Non-persistent derived and scratch buffers
+        self._gamma_per_atom = nn.parameter.Buffer(
+            torch.empty((ensemble.total_atoms, 1), device=self._device, dtype=self._dtype),
+            persistent=False,
+        )
+        self._temperature_per_atom = nn.parameter.Buffer(
+            torch.empty((ensemble.total_atoms, 1), device=self._device, dtype=self._dtype),
+            persistent=False,
+        )
+        self._dt_per_atom = nn.parameter.Buffer(
+            torch.empty((ensemble.total_atoms, 1), device=self._device, dtype=self._dtype),
+            persistent=False,
+        )
+        self._exp_factor = nn.parameter.Buffer(
+            torch.empty((ensemble.total_atoms, 1), device=self._device, dtype=self._dtype),
+            persistent=False,
+        )
+        self._noise_std = nn.parameter.Buffer(
+            torch.empty((ensemble.total_atoms, 1), device=self._device, dtype=self._dtype),
+            persistent=False,
+        )
         self.dv = nn.parameter.Buffer(
             torch.empty_like(ensemble.velocities),
             persistent=False,
@@ -376,6 +458,16 @@ class BAOABLangevinIntegrator(Integrator):
         self.set_gamma(gamma)
         self.set_temperature(temperature)
         self.set_dt(dt)
+        self._initialized = True
+        self._update_coefficients()
+
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse=recurse)
+        self._device = self._dt.device
+        self._dtype = self._dt.dtype
+        if self._initialized:
+            self._update_coefficients()
+        return self
 
     def _system_parameter(self, value, name):
         return _as_system_parameter(
@@ -390,43 +482,41 @@ class BAOABLangevinIntegrator(Integrator):
         gamma = self._system_parameter(gamma, "gamma")
         _validate_nonnegative_finite(gamma, "gamma")
 
-        self._gamma = gamma / PICOSEC2TIMEU
-        self._gamma_per_atom = self._expand_to_atoms(self._gamma)
-        self._update_coefficients()
+        self._gamma.copy_(gamma / PICOSEC2TIMEU)
+        self._gamma_per_atom.copy_(self._expand_to_atoms(self._gamma))
+        if self._initialized:
+            self._update_coefficients()
 
     def set_temperature(self, temperature):
         """Set target temperature(s) in Kelvin, scalar or per-system."""
         temperature = self._system_parameter(temperature, "temperature")
         _validate_nonnegative_finite(temperature, "temperature")
 
-        self._temperature = temperature
-        self._temperature_per_atom = self._expand_to_atoms(self._temperature)
-        self._update_coefficients()
+        self._temperature.copy_(temperature)
+        self._temperature_per_atom.copy_(self._expand_to_atoms(self._temperature))
+        if self._initialized:
+            self._update_coefficients()
 
     def set_dt(self, dt):
         """Set timestep(s) in fs, scalar or per-system."""
         dt = self._system_parameter(dt, "dt")
         _validate_positive_finite(dt, "dt")
 
-        self._dt = dt / TIMEFACTOR
-        self._dt_per_atom = self._expand_to_atoms(self._dt)
-        self._update_coefficients()
+        self._dt.copy_(dt / TIMEFACTOR)
+        self._dt_per_atom.copy_(self._expand_to_atoms(self._dt))
+        if self._initialized:
+            self._update_coefficients()
 
     def _update_coefficients(self):
-        if not all(hasattr(self, attr) for attr in (
-            "_gamma_per_atom",
-            "_temperature_per_atom",
-            "_dt_per_atom",
-        )):
-            return
-
-        self._exp_factor, self._noise_std = _compute_ou_coefficients(
+        exp_factor, noise_std = _compute_ou_coefficients(
             self._gamma_per_atom,
             self._dt_per_atom,
             self._temperature_per_atom,
             self.ensemble.masses,
             self.kB,
         )
+        self._exp_factor.copy_(exp_factor)
+        self._noise_std.copy_(noise_std)
 
     def forward(self):
         """

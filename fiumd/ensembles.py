@@ -125,55 +125,119 @@ class Ensemble(nn.Module):
         self.nnp_charges = nnp_charges
         self.nnp_spins = nnp_spins
         
-        self.natoms_per_system = torch.tensor([s.natoms for s in systems], device=self.device, dtype=torch.long)
-        self.total_atoms = self.natoms_per_system.sum()
+        self.natoms_per_system = nn.parameter.Buffer(
+            torch.tensor([s.natoms for s in systems], device=self.device, dtype=torch.long),
+            persistent=True,
+        )
+        self.total_atoms = int(self.natoms_per_system.sum().item())
 
-        self.atom_offsets = torch.tensor([0] + [s.natoms for s in systems][:-1], device=self.device, dtype=torch.long).cumsum(0)
-        self.atom_to_system = torch.repeat_interleave(torch.arange(self.nsystems, device=self.device, dtype=torch.long), self.natoms_per_system)
+        self.atom_offsets = nn.parameter.Buffer(
+            torch.tensor([0] + [s.natoms for s in systems][:-1], device=self.device, dtype=torch.long).cumsum(0),
+            persistent=True,
+        )
+        self.atom_to_system = nn.parameter.Buffer(
+            torch.repeat_interleave(
+                torch.arange(self.nsystems, device=self.device, dtype=torch.long),
+                self.natoms_per_system,
+            ),
+            persistent=True,
+        )
 
         self.atom_types = sum([s.params.atomtypes.tolist() for s in systems], [])
         self.atom_type_map = {t: i for i, t in enumerate(sorted(set(self.atom_types)))}
-        self.atom_type_indices = torch.tensor([self.atom_type_map[t] for t in self.atom_types], device=self.device, dtype=torch.long)
+        self.atom_type_indices = nn.parameter.Buffer(
+            torch.tensor([self.atom_type_map[t] for t in self.atom_types], device=self.device, dtype=torch.long),
+            persistent=True,
+        )
 
-        self.masses = torch.cat([s.params.masses.to(self.device, self.dtype) for s in systems], dim=0)
-        self.inv_masses = 1.0 / self.masses
+        self.masses = nn.parameter.Buffer(
+            torch.cat([s.params.masses.to(self.device, self.dtype) for s in systems], dim=0),
+            persistent=True,
+        )
+        self.inv_masses = nn.parameter.Buffer(1.0 / self.masses, persistent=True)
 
-        self.positions = torch.zeros((self.total_atoms, 3),
-                                     requires_grad=False,
-                                     device=self.device, dtype=self.dtype)
+        self.positions = nn.parameter.Buffer(
+            torch.zeros((self.total_atoms, 3), requires_grad=False, device=self.device, dtype=self.dtype),
+            persistent=True,
+        )
         self._positions_set = False
-        self.velocities = torch.zeros_like(self.positions)
-        self.forces = torch.zeros_like(self.positions)
-        self.energy = torch.zeros(self.nsystems, device=self.device, dtype=self.dtype)
+        self.velocities = nn.parameter.Buffer(torch.zeros_like(self.positions), persistent=True)
+        self.forces = nn.parameter.Buffer(torch.zeros_like(self.positions), persistent=True)
+        self.energy = nn.parameter.Buffer(
+            torch.zeros(self.nsystems, device=self.device, dtype=self.dtype),
+            persistent=True,
+        )
 
         # Box side lengths per system; non-periodic systems (System(box=None)) have zeros.
-        self.box = torch.stack([s.box.to(self.device, self.dtype) for s in systems], dim=0)
+        self.box = nn.parameter.Buffer(
+            torch.stack([s.box.to(self.device, self.dtype) for s in systems], dim=0),
+            persistent=True,
+        )
         self._periodic_flags = [bool(s.periodic) for s in systems]
-        self.periodic = torch.tensor(self._periodic_flags, device=self.device, dtype=torch.bool)
+        self.periodic = nn.parameter.Buffer(
+            torch.tensor(self._periodic_flags, device=self.device, dtype=torch.bool),
+            persistent=True,
+        )
         self._any_periodic = any(self._periodic_flags)
         self._any_nonperiodic = not all(self._periodic_flags)
 
         self._build_global_pairs_and_maps()
 
-        self._box_expanded = self.box[self.pair_to_system]  # shape: (n_pairs, 3)
+        self._box_expanded = nn.parameter.Buffer(
+            self.box[self.pair_to_system], persistent=False
+        )  # shape: (n_pairs, 3)
         # Mask for minimum_image_ (None when all systems are periodic: no extra work)
-        self._pair_nonperiodic = self.nonperiodic_mask(self.pair_to_system)
+        self.register_buffer(
+            "_pair_nonperiodic",
+            self.nonperiodic_mask(self.pair_to_system),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_box_vectors",
+            self._nnp_box_vectors(),
+            persistent=False,
+        )
 
-        self._box_vectors = self._nnp_box_vectors()
+        self.n_pairs = int(self.global_pair_idx.shape[0])
 
-        self.n_pairs = self.global_pair_idx.shape[0]
-
-        self.pairs_distances = torch.empty((self.n_pairs,), device=self.device, dtype=self.dtype)
-        self.pairs_unitvec = torch.empty((self.n_pairs, 3), device=self.device, dtype=self.dtype)
-        self.pairs_relative_positions = torch.empty((self.n_pairs, 3), device=self.device, dtype=self.dtype)
-        
-        self._pbc_offset = torch.empty((self.n_pairs, 3), device=self.device, dtype=self.dtype)
+        self.pairs_distances = nn.parameter.Buffer(
+            torch.empty((self.n_pairs,), device=self.device, dtype=self.dtype),
+            persistent=False,
+        )
+        self.pairs_unitvec = nn.parameter.Buffer(
+            torch.empty((self.n_pairs, 3), device=self.device, dtype=self.dtype),
+            persistent=False,
+        )
+        self.pairs_relative_positions = nn.parameter.Buffer(
+            torch.empty((self.n_pairs, 3), device=self.device, dtype=self.dtype),
+            persistent=False,
+        )
+        self._pbc_offset = nn.parameter.Buffer(
+            torch.empty((self.n_pairs, 3), device=self.device, dtype=self.dtype),
+            persistent=False,
+        )
         
 
         # self.nl_builder = fiumd.neighbours.NeighbourListBuilder(n_pairs=self.n_pairs, cutoff=cutoff, device=self.device, dtype=self.dtype)
 
         self.force_modules = nn.ModuleList(self._build_force_terms())
         self._check_cutoffs_vs_box()
+
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse=recurse)
+        for mapping in (
+            self.term_to_pair_by_force,
+            self.global_atom_idx_by_force,
+            self.term_to_system_by_force,
+            self.term_to_param_idx_by_force,
+        ):
+            for key, val in mapping.items():
+                if isinstance(val, torch.Tensor):
+                    mapping[key] = fn(val)
+        self.device = self.positions.device
+        self.dtype = self.positions.dtype
+        self.inv_masses.copy_(1.0 / self.masses)
+        return self
 
     def nonperiodic_mask(self, term_to_system: torch.Tensor):
         """
@@ -284,9 +348,11 @@ class Ensemble(nn.Module):
             else:
                 all_pairs_by_system.append(torch.empty((0, 2), dtype=torch.long))
 
-        self.global_pair_idx, self.pair_to_system = local_to_global_idxs(
+        global_pair_idx, pair_to_system = local_to_global_idxs(
             all_pairs_by_system, self.natoms_per_system, device=device
         )
+        self.global_pair_idx = nn.parameter.Buffer(global_pair_idx, persistent=True)
+        self.pair_to_system = nn.parameter.Buffer(pair_to_system, persistent=True)
         pair_list_forces = []
         for force_name in self._force_terms:
             if registry[force_name].uses_pair_list:
@@ -528,18 +594,18 @@ class Ensemble(nn.Module):
     def set_positions(self, positions: torch.Tensor):
         assert positions.shape == self.positions.shape, \
             f"Expected shape {self.positions.shape}, got {positions.shape}"
-        self.positions = positions.detach().to(self.device, self.dtype)
+        self.positions.copy_(positions.detach().to(self.device, self.dtype))
         self.positions.requires_grad_(False)
         self._positions_set = True
 
         self._update_pairs_geometry_()
         self.compute_forces()  # Initialize forces consistent with the new positions
         self.forces.requires_grad_(False)
-        
+
     def set_velocities(self, velocities: torch.Tensor):
         assert velocities.shape == self.velocities.shape, \
             f"Expected shape {self.velocities.shape}, got {velocities.shape}"
-        self.velocities = velocities.to(self.device, self.dtype)
+        self.velocities.copy_(velocities.detach().to(self.device, self.dtype))
         self.velocities.requires_grad_(False)
 
 
@@ -563,12 +629,18 @@ class Ensemble(nn.Module):
 
         self.box.copy_(box)
 
-        # Update expanded per-pair box values
-        self._box_expanded = self.box[self.pair_to_system]  # re-create on demand
-        self._box_vectors = self._nnp_box_vectors()
+        # Update expanded per-pair box values in place to preserve non-persistent buffers
+        self._box_expanded.copy_(self.box[self.pair_to_system])
+        new_box_vectors = self._nnp_box_vectors()
+        if self._box_vectors is not None and new_box_vectors is not None:
+            self._box_vectors.copy_(new_box_vectors)
         for f in self.force_modules:
             if isinstance(f, fiumd.forces.TorchMDNetForce) and self._box_vectors is not None:
-                f.box = self._box_vectors.to(dtype=f.dtype)
+                synced = self._box_vectors.to(device=f.embeddings.device, dtype=f.dtype)
+                if f.box is not None:
+                    f.box.copy_(synced)
+                else:
+                    f.register_buffer("box", synced, persistent=True)
 
         if self._positions_set:
             self._update_pairs_geometry_()
