@@ -2,14 +2,74 @@ import torch
 import torch.nn as nn
 import fiumd
 
-# Constants
+# Constants (AKMA units: kcal/mol, Å, u, fs, K)
 TIMEFACTOR = 48.88821
 BOLTZMAN = 0.001987191
 PICOSEC2TIMEU = 1000.0 / TIMEFACTOR
 
-# TIMEFACTOR = torch.tensor(48.88821, dtype=torch.float32)
-# BOLTZMAN = torch.tensor(0.001987191, dtype=torch.float32)
-# PICOSEC2TIMEU = torch.tensor(1000.0, dtype=torch.float32) / TIMEFACTOR
+
+def _as_system_parameter(value, name, nsystems, device, dtype):
+    """Convert a scalar or ``(nsystems,)`` tensor to a detached per-system tensor."""
+    if isinstance(value, bool):
+        raise TypeError(
+            f"{name} must be a float, int, or Tensor of shape ({nsystems},), got bool"
+        )
+    if isinstance(value, (float, int)):
+        return torch.full(
+            (nsystems,),
+            float(value),
+            device=device,
+            dtype=dtype,
+        )
+    if isinstance(value, torch.Tensor):
+        if value.dtype == torch.bool:
+            raise TypeError(f"{name} must be numeric, not bool.")
+        if value.shape != (nsystems,):
+            raise ValueError(
+                f"{name} must be a scalar or have shape "
+                f"({nsystems},), got {tuple(value.shape)}"
+            )
+        return value.detach().to(device=device, dtype=dtype)
+    raise TypeError(
+        f"{name} must be a float, int, or Tensor of shape ({nsystems},), "
+        f"got {type(value).__name__}"
+    )
+
+
+def _validate_positive_finite(tensor, name):
+    if not bool(torch.all(torch.isfinite(tensor) & (tensor > 0))):
+        raise ValueError(f"{name} must be finite and positive.")
+
+
+def _validate_nonnegative_finite(tensor, name):
+    if not bool(torch.all(torch.isfinite(tensor) & (tensor >= 0))):
+        raise ValueError(f"{name} must be finite and non-negative.")
+
+
+def _validate_generator(generator):
+    if generator is not None and not isinstance(generator, torch.Generator):
+        raise TypeError(
+            f"generator must be a torch.Generator or None, got {type(generator).__name__}"
+        )
+
+
+def _expand_to_atoms(values, natoms_per_system):
+    """Expand a ``(nsystems,)`` per-system tensor to shape ``(total_atoms, 1)``."""
+    return torch.repeat_interleave(values, natoms_per_system).unsqueeze(1)
+
+
+def _compute_ou_coefficients(gamma_per_atom, dt_per_atom, temperature_per_atom, masses, kB):
+    """Compute exact Ornstein-Uhlenbeck velocity decay and noise standard deviation.
+
+    Uses ``-torch.expm1(-2 * gamma * dt)`` for ``1 - exp(-2 * gamma * dt)`` to
+    avoid catastrophic cancellation and negative rounding at small ``gamma * dt``.
+    """
+    gamma_dt = gamma_per_atom * dt_per_atom
+    exp_factor = torch.exp(-gamma_dt)
+    var_factor = -torch.expm1(-2.0 * gamma_dt)
+    noise_std = torch.sqrt(var_factor * kB * temperature_per_atom / masses)
+    return exp_factor, noise_std
+
 
 class Integrator(nn.Module):
     """
@@ -18,12 +78,12 @@ class Integrator(nn.Module):
     """
     def __init__(self):
         super().__init__()
-        
+
     def forward(self):
         """
         Advance the ensemble state by one timestep of length dt.
         """
-        raise NotImplementedError("Integrator subclasses must implement the step method.")
+        raise NotImplementedError("Integrator subclasses must implement the forward method.")
 
 
 class VelocityVerletIntegrator(Integrator):
@@ -35,6 +95,8 @@ class VelocityVerletIntegrator(Integrator):
     dt : float or Tensor
         Integration timestep in fs. If a Tensor is provided, it must
         have shape (nsystems,), assigning one timestep to each system.
+    ensemble : Ensemble
+        The ensemble object to integrate.
     """
 
     def __init__(self, dt, ensemble: fiumd.ensembles.Ensemble):
@@ -56,45 +118,16 @@ class VelocityVerletIntegrator(Integrator):
         )
 
     def _system_parameter(self, value, name):
-        if isinstance(value, (float, int)):
-            return torch.full(
-                (self.ensemble.nsystems,),
-                value,
-                device=self._device,
-                dtype=self._dtype,
-            )
-
-        elif isinstance(value, torch.Tensor):
-            if value.shape != (self.ensemble.nsystems,):
-                raise ValueError(
-                    f"{name} must be a scalar or have shape "
-                    f"({self.ensemble.nsystems},), got {value.shape}"
-                )
-
-            return value.to(
-                device=self._device,
-                dtype=self._dtype,
-            )
-
-        else:
-            raise TypeError(
-                f"{name} must be a float, int, or Tensor, "
-                f"got {type(value)}"
-            )
+        return _as_system_parameter(
+            value, name, self.ensemble.nsystems, self._device, self._dtype
+        )
 
     def _expand_to_atoms(self, values):
-        return torch.cat([
-            values[i].expand(natoms, 1)
-            for i, natoms in enumerate(
-                self.ensemble.natoms_per_system
-            )
-        ], dim=0)
+        return _expand_to_atoms(values, self.ensemble.natoms_per_system)
 
     def set_dt(self, dt):
         dt = self._system_parameter(dt, "dt")
-
-        if torch.any(dt <= 0):
-            raise ValueError("dt must be positive.")
+        _validate_positive_finite(dt, "dt")
 
         self._dt = dt / TIMEFACTOR
         self._dt_per_atom = self._expand_to_atoms(self._dt)
@@ -134,30 +167,42 @@ class VelocityVerletIntegrator(Integrator):
 
     def methods_info(self):
         fiumd.utils.methods_info(self)
-        
+
 
 class LangevinThermostat(nn.Module):
-    def __init__(self, gamma, temperature, dt, ensemble: fiumd.ensembles.Ensemble):
+    def __init__(
+        self,
+        gamma,
+        temperature,
+        dt,
+        ensemble: fiumd.ensembles.Ensemble,
+        generator: torch.Generator | None = None,
+    ):
         """
-        Langevin thermostat for use in molecular dynamics simulations.
+        Exact Ornstein-Uhlenbeck Langevin thermostat (``O`` step) for velocities.
 
         Parameters
         ----------
         gamma : float or Tensor
-            Friction coefficient (1/ps). Scalar or (nsystems,) tensor.
+            Friction coefficient (1/ps). Scalar or (nsystems,) tensor, >= 0.
         temperature : float or Tensor
-            Temperature(s) in Kelvin. Scalar or (nsystems,) tensor.
+            Temperature(s) in Kelvin. Scalar or (nsystems,) tensor, >= 0.
         dt : float or Tensor
-            Time step (fs). Scalar or (nsystems,) tensor.
+            Time step (fs). Scalar or (nsystems,) tensor, > 0.
         ensemble : Ensemble
             The ensemble object, needed for atom/system information.
+        generator : torch.Generator or None, optional
+            Optional random number generator (must be on the same device as
+            ``ensemble``) for reproducible, isolated RNG streams.
         """
         super().__init__()
+        _validate_generator(generator)
 
         self.kB = BOLTZMAN
         self.ensemble = ensemble
         self._device = ensemble.device
         self._dtype = ensemble.dtype
+        self._generator = generator
 
         # Preallocated noise buffer: shape (total_atoms, 3)
         self._noise = torch.empty(
@@ -171,49 +216,19 @@ class LangevinThermostat(nn.Module):
         self.set_dt(dt)
 
     def _system_parameter(self, value, name):
-        """
-        Convert a scalar or per-system tensor to a tensor of shape
-        (nsystems,).
-        """
-
-        if isinstance(value, (float, int)):
-            return torch.full(
-                (self.ensemble.nsystems,),
-                value,
-                device=self._device,
-                dtype=self._dtype,
-            )
-
-        elif isinstance(value, torch.Tensor):
-            if value.shape != (self.ensemble.nsystems,):
-                raise ValueError(
-                    f"{name} must be a scalar or tensor of shape "
-                    f"({self.ensemble.nsystems},), got {value.shape}"
-                )
-
-            return value.to(
-                device=self._device,
-                dtype=self._dtype,
-            )
-
-        else:
-            raise TypeError(
-                f"{name} must be a float, int, or tensor of shape "
-                f"({self.ensemble.nsystems},)"
-            )
+        """Convert a scalar or per-system tensor to a tensor of shape (nsystems,)."""
+        return _as_system_parameter(
+            value, name, self.ensemble.nsystems, self._device, self._dtype
+        )
 
     def _expand_to_atoms(self, values):
         """Expand per-system values to per-atom values."""
-
-        return torch.cat([
-            values[i].expand(natoms, 1)
-            for i, natoms in enumerate(self.ensemble.natoms_per_system)
-            ], dim=0)
+        return _expand_to_atoms(values, self.ensemble.natoms_per_system)
 
     def set_gamma(self, gamma):
-        """Set friction coefficient(s), scalar or per-system."""
-
+        """Set friction coefficient(s) in 1/ps, scalar or per-system."""
         gamma = self._system_parameter(gamma, "gamma")
+        _validate_nonnegative_finite(gamma, "gamma")
 
         # Convert from 1/ps to internal time units.
         self._gamma = gamma / PICOSEC2TIMEU
@@ -224,26 +239,23 @@ class LangevinThermostat(nn.Module):
         self._update_coefficients()
 
     def set_temperature(self, temperature):
-        """Set temperature(s), scalar or per-system."""
+        """Set temperature(s) in Kelvin, scalar or per-system."""
+        temperature = self._system_parameter(temperature, "temperature")
+        _validate_nonnegative_finite(temperature, "temperature")
 
-        self._temperature = self._system_parameter(
-            temperature,
-            "temperature",
-        )
+        self._temperature = temperature
 
         # Expand to per-atom values.
-        self._temperature_per_atom = self._expand_to_atoms(
-            self._temperature
-        )
+        self._temperature_per_atom = self._expand_to_atoms(self._temperature)
 
         self._update_coefficients()
 
     def set_dt(self, dt):
-        """Set timestep(s), scalar or per-system."""
-
+        """Set timestep(s) in fs, scalar or per-system."""
         dt = self._system_parameter(dt, "dt")
+        _validate_positive_finite(dt, "dt")
 
-        # Convert from ps to internal time units.
+        # Convert from fs to internal time units.
         self._dt = dt / TIMEFACTOR
 
         # Expand to per-atom values.
@@ -258,7 +270,6 @@ class LangevinThermostat(nn.Module):
         Does nothing until gamma, temperature, and dt have all
         been initialized.
         """
-
         if not all(hasattr(self, attr) for attr in (
             "_gamma_per_atom",
             "_temperature_per_atom",
@@ -266,45 +277,28 @@ class LangevinThermostat(nn.Module):
         )):
             return
 
-        # Exact Ornstein-Uhlenbeck propagation factor:
-        #
-        # v' = exp(-gamma * dt) * v + noise
-        #
-        self._exp_factor = torch.exp(
-            -self._gamma_per_atom * self._dt_per_atom
+        # Exact Ornstein-Uhlenbeck propagation factor and noise std:
+        #   v' = exp(-gamma * dt) * v + sqrt((1 - exp(-2 * gamma * dt)) * kB * T / m) * xi
+        self._exp_factor, self._noise_std = _compute_ou_coefficients(
+            self._gamma_per_atom,
+            self._dt_per_atom,
+            self._temperature_per_atom,
+            self.ensemble.masses,
+            self.kB,
         )
-
-        # Exact OU noise standard deviation:
-        #
-        # sigma = sqrt(
-        #     (1 - exp(-2 * gamma * dt))
-        #     * kB * T / m
-        # )
-        #
-        
-        self._noise_std = torch.sqrt(
-            (1 - self._exp_factor**2)
-            * self.kB
-            * self._temperature_per_atom
-            / self.ensemble.masses
-        )#.unsqueeze(-1)
 
     def forward(self):
         """
         Apply the Langevin thermostat (OU step) to the velocities.
         """
-
         torch.randn(
             self._noise.size(),
+            generator=self._generator,
             out=self._noise,
         )
 
         self._noise.mul_(self._noise_std)
-
-        self.ensemble.velocities.mul_(
-            self._exp_factor#.unsqueeze(-1)
-        )
-
+        self.ensemble.velocities.mul_(self._exp_factor)
         self.ensemble.velocities.add_(self._noise)
 
     def attrs_info(self):
@@ -312,6 +306,174 @@ class LangevinThermostat(nn.Module):
 
     def methods_info(self):
         fiumd.utils.methods_info(self)
+
+
+class BAOABLangevinIntegrator(Integrator):
+    """
+    Symmetric BAOAB Langevin integrator for canonical (NVT) sampling.
+
+    Advances each system in a heterogeneous batch with its own friction
+    ``gamma``, target ``temperature``, and timestep ``dt`` using the
+    symmetric splitting (Leimkuhler & Matthews, 2013):
+
+    ``B(dt/2) -> A(dt/2) -> O(dt) -> A(dt/2) -> force(R) -> B(dt/2)``
+
+    where ``B`` is a velocity kick, ``A`` is a position drift, and ``O`` is
+    an exact Ornstein-Uhlenbeck velocity refresh. Unlike asymmetric ``BABO``
+    (``VelocityVerletIntegrator`` + ``LangevinThermostat``), BAOAB preserves
+    exact configurational sampling (``T_conf == T_target``) for harmonic modes
+    for all ``omega * dt < 2`` and is the recommended canonical NVT integrator.
+    When ``gamma == 0``, it reduces to deterministic Velocity Verlet.
+
+    Assumes ``ensemble.forces`` is already initialized at the current positions
+    (e.g., via ``ensemble.set_positions(...)``).
+
+    Parameters
+    ----------
+    gamma : float or Tensor
+        Friction coefficient (1/ps). Scalar or ``(nsystems,)`` tensor, ``>= 0``.
+    temperature : float or Tensor
+        Target temperature(s) in Kelvin. Scalar or ``(nsystems,)`` tensor, ``>= 0``.
+    dt : float or Tensor
+        Integration timestep(s) in fs. Scalar or ``(nsystems,)`` tensor, ``> 0``.
+    ensemble : Ensemble
+        The ensemble object to integrate.
+    generator : torch.Generator or None, optional
+        Optional random number generator (must be on the same device as
+        ``ensemble``) for reproducible, isolated RNG streams.
+    """
+
+    def __init__(
+        self,
+        gamma,
+        temperature,
+        dt,
+        ensemble: fiumd.ensembles.Ensemble,
+        generator: torch.Generator | None = None,
+    ):
+        super().__init__()
+        _validate_generator(generator)
+
+        self.kB = BOLTZMAN
+        self.ensemble = ensemble
+        self._device = ensemble.device
+        self._dtype = ensemble.dtype
+        self._generator = generator
+
+        self.dv = nn.parameter.Buffer(
+            torch.empty_like(ensemble.velocities),
+            persistent=False,
+        )
+        self.dx = nn.parameter.Buffer(
+            torch.empty_like(ensemble.velocities),
+            persistent=False,
+        )
+        self._noise = nn.parameter.Buffer(
+            torch.empty_like(ensemble.velocities),
+            persistent=False,
+        )
+
+        self.set_gamma(gamma)
+        self.set_temperature(temperature)
+        self.set_dt(dt)
+
+    def _system_parameter(self, value, name):
+        return _as_system_parameter(
+            value, name, self.ensemble.nsystems, self._device, self._dtype
+        )
+
+    def _expand_to_atoms(self, values):
+        return _expand_to_atoms(values, self.ensemble.natoms_per_system)
+
+    def set_gamma(self, gamma):
+        """Set friction coefficient(s) in 1/ps, scalar or per-system."""
+        gamma = self._system_parameter(gamma, "gamma")
+        _validate_nonnegative_finite(gamma, "gamma")
+
+        self._gamma = gamma / PICOSEC2TIMEU
+        self._gamma_per_atom = self._expand_to_atoms(self._gamma)
+        self._update_coefficients()
+
+    def set_temperature(self, temperature):
+        """Set target temperature(s) in Kelvin, scalar or per-system."""
+        temperature = self._system_parameter(temperature, "temperature")
+        _validate_nonnegative_finite(temperature, "temperature")
+
+        self._temperature = temperature
+        self._temperature_per_atom = self._expand_to_atoms(self._temperature)
+        self._update_coefficients()
+
+    def set_dt(self, dt):
+        """Set timestep(s) in fs, scalar or per-system."""
+        dt = self._system_parameter(dt, "dt")
+        _validate_positive_finite(dt, "dt")
+
+        self._dt = dt / TIMEFACTOR
+        self._dt_per_atom = self._expand_to_atoms(self._dt)
+        self._update_coefficients()
+
+    def _update_coefficients(self):
+        if not all(hasattr(self, attr) for attr in (
+            "_gamma_per_atom",
+            "_temperature_per_atom",
+            "_dt_per_atom",
+        )):
+            return
+
+        self._exp_factor, self._noise_std = _compute_ou_coefficients(
+            self._gamma_per_atom,
+            self._dt_per_atom,
+            self._temperature_per_atom,
+            self.ensemble.masses,
+            self.kB,
+        )
+
+    def forward(self):
+        """
+        Advance the ensemble by one symmetric BAOAB Langevin step.
+        """
+        # B(dt/2): v <- v + (dt/2) * F(t) / m
+        self.dv.copy_(self.ensemble.forces)
+        self.dv.mul_(0.5 * self._dt_per_atom)
+        self.dv.mul_(self.ensemble.inv_masses)
+        self.ensemble.velocities.add_(self.dv)
+
+        # A(dt/2): R <- R + (dt/2) * v
+        self.dx.copy_(self.ensemble.velocities)
+        self.dx.mul_(0.5 * self._dt_per_atom)
+        self.ensemble.positions.add_(self.dx)
+
+        # O(dt): exact Ornstein-Uhlenbeck velocity refresh
+        torch.randn(
+            self._noise.size(),
+            generator=self._generator,
+            out=self._noise,
+        )
+        self._noise.mul_(self._noise_std)
+        self.ensemble.velocities.mul_(self._exp_factor)
+        self.ensemble.velocities.add_(self._noise)
+
+        # A(dt/2): R <- R + (dt/2) * v
+        self.dx.copy_(self.ensemble.velocities)
+        self.dx.mul_(0.5 * self._dt_per_atom)
+        self.ensemble.positions.add_(self.dx)
+
+        # Update geometry and evaluate F(R(t + dt))
+        self.ensemble._update_pairs_geometry_()
+        self.ensemble.compute_forces()
+
+        # B(dt/2): v <- v + (dt/2) * F(t + dt) / m
+        self.dv.copy_(self.ensemble.forces)
+        self.dv.mul_(0.5 * self._dt_per_atom)
+        self.dv.mul_(self.ensemble.inv_masses)
+        self.ensemble.velocities.add_(self.dv)
+
+    def attrs_info(self):
+        fiumd.utils.attrs_info(self)
+
+    def methods_info(self):
+        fiumd.utils.methods_info(self)
+
 
 def maxwell_boltzmann(masses, T, replicas=1):
     natoms = len(masses)
