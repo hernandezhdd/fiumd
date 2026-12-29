@@ -199,5 +199,141 @@ def test_parameters_nnp_only_and_mass_validation():
         raise AssertionError("expected RuntimeError when masses is None and ff is None")
 
 
+def test_parameters_preserves_float64_precision():
+    """Parameters builds tensors in float64 before precision_(), avoiding silent float32 truncation (D4)."""
+    import math
+    import numpy as np
+    from fiumd.ensembles import Ensemble
+    from fiumd.parameters import Parameters
+    from fiumd.systems import System
+
+    # High-precision values whose float32 truncation error is > 1e-8
+    mass_val = 12.011234567890123
+    charge_val = -0.3141592653589793
+    bond_k = 123.45678901234567
+    bond_r0 = 3.812345678901234
+    lj_sigma = 4.123456789012345
+    lj_eps = 0.2718281828459045
+    ang_k = 55.12345678901234
+    ang_theta = math.radians(109.47122063449069)
+    dih_k = 0.6180339887498949
+    dih_phase = math.radians(123.456789012345)
+    impr_k = 7.654321098765432
+    impr_phase = math.radians(17.123456789012)
+    s14_a, e14_a = 3.912345678901234, 0.141592653589793
+    s14_b, e14_b = 3.712345678901234, 0.223606797749979
+
+    class HighPrecFF:
+        prm = object()  # enables ff-mass lookup when mol.masses is zeros/None
+
+        def get_mass(self, at):
+            return mass_val
+
+        def get_LJ(self, at):
+            return (lj_sigma, lj_eps)
+
+        def get_bond(self, a, b):
+            return (bond_k, bond_r0)
+
+        def get_angle(self, a, b, c):
+            return (ang_k, ang_theta)
+
+        def get_dihedral(self, a, b, c, d):
+            return [(dih_k, dih_phase, 2.0)]
+
+        def get_improper(self, a, b, c, d):
+            return (impr_k, impr_phase, 0.0)
+
+        def get_14(self, a, b, c, d):
+            return (2.0, 1.2, s14_a, e14_a, s14_b, e14_b)
+
+    # 4-atom linear chain with bonds, angles, dihedral, and improper
+    mol = molecule_from_bonds([[0, 1], [1, 2], [2, 3]], ["CAA", "CAA", "CAA", "CAA"])
+    mol.masses = np.full(4, mass_val, dtype=np.float64)
+    mol.charge = np.full(4, charge_val, dtype=np.float64)
+    mol.impropers = np.array([[0, 1, 2, 3]], dtype=np.uint32)
+
+    all_terms = ("bonds", "angles", "dihedrals", "impropers", "1-4", "lj")
+    p64 = Parameters(HighPrecFF(), mol, terms=all_terms, precision=torch.float64)
+
+    assert p64.masses.dtype == torch.float64
+    assert p64.charges.dtype == torch.float64
+    assert p64.nonbonded_params["idx"].dtype == torch.long
+    assert p64.nonbonded_params["params"].dtype == torch.float64
+    assert p64.bond_params["params"].dtype == torch.float64
+    assert p64.angle_params["params"].dtype == torch.float64
+    assert p64.dihedral_params["params"].dtype == torch.float64
+    assert p64.improper_params["params"].dtype == torch.float64
+    assert p64.nonbonded_14_params["params"].dtype == torch.float64
+
+    def _assert_exact_f64(actual, expected, name):
+        # Must agree to float64 precision AND differ from float32-truncated value
+        scale = abs(expected)
+        assert abs(float(actual) - expected) < 1e-15 * scale, name
+        f32_err = abs(float(np.float32(expected)) - expected)
+        assert f32_err > 1e-9 * scale, f"test constant {name} not sensitive to float32"
+
+    _assert_exact_f64(p64.masses[0, 0], mass_val, "mol.masses")
+    _assert_exact_f64(p64.charges[0], charge_val, "charges")
+    _assert_exact_f64(p64.bond_params["params"][0, 0], bond_k, "bond_k")
+    _assert_exact_f64(p64.bond_params["params"][0, 1], bond_r0, "bond_r0")
+    _assert_exact_f64(p64.nonbonded_params["params"][0, 0], lj_sigma, "lj_sigma")
+    _assert_exact_f64(p64.nonbonded_params["params"][0, 1], lj_eps, "lj_eps")
+    _assert_exact_f64(p64.angle_params["params"][0, 0], ang_k, "ang_k")
+    _assert_exact_f64(p64.angle_params["params"][0, 1], ang_theta, "ang_theta")
+    _assert_exact_f64(p64.dihedral_params["params"][0, 0], dih_k, "dih_k")
+    _assert_exact_f64(p64.dihedral_params["params"][0, 1], dih_phase, "dih_phase")
+    _assert_exact_f64(p64.improper_params["params"][0, 0], impr_k, "impr_k")
+    _assert_exact_f64(p64.improper_params["params"][0, 1], impr_phase, "impr_phase")
+
+    # 1-4 A and B computed in Python float64
+    sig14 = 0.5 * (s14_a + s14_b)
+    eps14 = math.sqrt(e14_a * e14_b)
+    b14_expected = 4.0 * eps14 * (sig14 ** 6)
+    a14_expected = b14_expected * (sig14 ** 6)
+    _assert_exact_f64(p64.nonbonded_14_params["params"][0, 0], a14_expected, "14_A")
+    _assert_exact_f64(p64.nonbonded_14_params["params"][0, 1], b14_expected, "14_B")
+
+    # _make_masses path (when mol.masses is all zeros and ff.prm is present)
+    mol_zero_m = molecule_from_bonds([[0, 1]], ["CAA", "CAA"])
+    mol_zero_m.masses = np.zeros(2, dtype=np.float64)
+    p64_ff_mass = Parameters(HighPrecFF(), mol_zero_m, terms=["bonds"], precision=torch.float64)
+    _assert_exact_f64(p64_ff_mass.masses[0, 0], mass_val, "ff.get_mass")
+
+    # float32 mode casts cleanly to float32
+    p32 = Parameters(HighPrecFF(), mol, terms=all_terms, precision=torch.float32)
+    assert p32.masses.dtype == torch.float32
+    assert p32.bond_params["params"].dtype == torch.float32
+    assert p32.nonbonded_params["params"].dtype == torch.float32
+    assert p32.dihedral_params["params"].dtype == torch.float32
+
+    # End-to-end Ensemble energy in float64 matches exact analytical float64 bond & repulsion values
+    p_ens = Parameters(HighPrecFF(), mol, terms=["bonds", "repulsioncg", "dihedrals"], precision=torch.float64)
+    sys_obj = System(molecule=mol, force_terms=["BondForce", "RepulsionCGForce"], params=p_ens, box=None)
+    ens = Ensemble([sys_obj], dtype=torch.float64)
+    pos = torch.tensor(
+        [[0.0, 0.0, 0.0],
+         [4.0, 0.0, 0.0],
+         [4.0, 4.0, 0.0],
+         [4.0, 4.0, 4.0]],
+        dtype=torch.float64,
+    )
+    ens.set_positions(pos)
+    expected_bond_e = 3.0 * bond_k * (4.0 - bond_r0) ** 2
+    b_coef = 4.0 * lj_eps * (lj_sigma ** 6)
+    # Non-bonded pairs for 0-1-2-3 with exclusions=1: (0,2) dist=sqrt(32), (1,3) dist=sqrt(32), (0,3) dist=sqrt(48)
+    expected_rep_e = b_coef * (2.0 / (32.0 ** 3) + 1.0 / (48.0 ** 3))
+    expected_total_e = expected_bond_e + expected_rep_e
+    assert abs(float(ens.energy[0]) - expected_total_e) < 1e-12 * abs(expected_total_e)
+
+    # Empty 1-4 (triangle ring where 1-4 pair is already excluded by bonds/angles) produces tensors, not lists
+    mol_ring4 = molecule_from_bonds([[0, 1], [1, 2], [2, 3], [3, 0]], ["CAA"] * 4)
+    mol_ring4.masses = np.full(4, mass_val, dtype=np.float64)
+    p_empty14 = Parameters(HighPrecFF(), mol_ring4, terms=("bonds", "angles", "dihedrals", "1-4"), precision=torch.float64)
+    assert isinstance(p_empty14.nonbonded_14_params["params"], torch.Tensor)
+    assert p_empty14.nonbonded_14_params["params"].shape == (0, 4)
+    assert p_empty14.nonbonded_14_params["params"].dtype == torch.float64
+
+
 if __name__ == "__main__":
     run_tests(globals())
