@@ -353,5 +353,51 @@ def test_integrator_and_thermostat_input_validation_and_atomic_setters():
     assert torch.all(baoab._noise_std == 0.0)
 
 
+def test_nve_second_order_energy_conservation_and_maxwell_boltzmann():
+    """VelocityVerlet and BAOAB(gamma=0) show O(dt^2) NVE energy scaling; maxwell_boltzmann handles 1-D/2-D masses."""
+    from fiumd.integrator import maxwell_boltzmann
+
+    s, xyz = make_system(8, 42, ALL_FORCES, side=None)
+    vel0 = torch.randn(xyz.shape, dtype=DTYPE, generator=torch.Generator().manual_seed(7)) * 0.015
+
+    for make_int in (
+        lambda dt, e: VelocityVerletIntegrator(dt=dt, ensemble=e),
+        lambda dt, e: BAOABLangevinIntegrator(0.0, 300.0, dt, e),
+    ):
+        stds = []
+        for dt in (0.5, 0.25, 0.125):
+            ens = build_ensemble([(s, xyz.clone())])
+            ens.set_velocities(vel0.clone())
+            integ = make_int(dt, ens)
+            etots = []
+            for _ in range(int(round(100.0 / dt))):
+                integ()
+                ekin = float(0.5 * (ens.masses * ens.velocities ** 2).sum())
+                etots.append(float(ens.energy[0]) + ekin)
+            stds.append(float(torch.tensor(etots, dtype=DTYPE).std()))
+        # Halving dt should reduce std(E_tot) by ~4x (O(dt^2))
+        assert 3.8 < stds[0] / stds[1] < 4.2, stds
+        assert 3.8 < stds[1] / stds[2] < 4.2, stds
+
+    # Regression test: 1-D masses of length 3 must broadcast along atom axis, not Cartesian axis!
+    m1d = torch.tensor([1.0, 100.0, 10000.0], dtype=DTYPE)
+    m2d = m1d.unsqueeze(1)
+    v1 = maxwell_boltzmann(m1d, T=300.0, replicas=2000, generator=torch.Generator().manual_seed(0))
+    v2 = maxwell_boltzmann(m2d, T=300.0, replicas=2000, generator=torch.Generator().manual_seed(0))
+    assert v1.shape == (2000, 3, 3) and torch.equal(v1, v2)
+    # Per-atom variance should scale as kB * T / m_i identically across x, y, z
+    for atom_idx, mass in enumerate(m1d.tolist()):
+        emp_var = float((v1[:, atom_idx, :] ** 2).mean())
+        expected_var = BOLTZMAN * 300.0 / mass
+        assert abs(emp_var / expected_var - 1.0) < 0.06, (atom_idx, emp_var, expected_var)
+
+    # Validation checks on maxwell_boltzmann
+    _expect_error(lambda: maxwell_boltzmann(m1d, T=-1.0), ValueError, "T")
+    _expect_error(lambda: maxwell_boltzmann(m1d, T=float("nan")), ValueError, "T")
+    _expect_error(lambda: maxwell_boltzmann(torch.tensor([1.0, 0.0]), T=300.0), ValueError, "masses")
+    _expect_error(lambda: maxwell_boltzmann(m1d, T=300.0, replicas=0), ValueError, "replicas")
+    _expect_error(lambda: maxwell_boltzmann(m1d, T=True), TypeError, "T")
+
+
 if __name__ == "__main__":
     run_tests(globals())

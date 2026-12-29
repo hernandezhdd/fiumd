@@ -565,12 +565,54 @@ class BAOABLangevinIntegrator(Integrator):
         fiumd.utils.methods_info(self)
 
 
-def maxwell_boltzmann(masses, T, replicas=1):
-    natoms = len(masses)
-    velocities = []
-    for i in range(replicas):
-        velocities.append(
-            torch.sqrt(T * BOLTZMAN / masses) * torch.randn((natoms, 3)).type_as(masses)
-        )
+def maxwell_boltzmann(masses, T, replicas=1, generator: torch.Generator | None = None):
+    """Sample Maxwell-Boltzmann velocities in AKMA units (Å / AKMA time unit).
 
-    return torch.stack(velocities, dim=0)
+    Parameters
+    ----------
+    masses : torch.Tensor
+        Atom masses (g/mol), shape ``(natoms,)`` or ``(natoms, 1)``, positive and finite.
+    T : float or int
+        Target temperature in Kelvin (finite, ``>= 0``).
+    replicas : int, optional
+        Number of independent velocity replicas to sample (``>= 1``, default: 1).
+    generator : torch.Generator or None, optional
+        Optional RNG (must be on the same device as ``masses``).
+
+    Returns
+    -------
+    torch.Tensor
+        Velocities of shape ``(replicas, natoms, 3)`` matching ``masses`` device/dtype.
+    """
+    _validate_generator(generator)
+    if not isinstance(masses, torch.Tensor) or not masses.is_floating_point():
+        raise TypeError("masses must be a floating-point Tensor.")
+    if masses.ndim == 1:
+        m = masses.unsqueeze(1)
+    elif masses.ndim == 2 and masses.shape[1] == 1:
+        m = masses
+    else:
+        raise ValueError(
+            f"masses must have shape (natoms,) or (natoms, 1), got {tuple(masses.shape)}"
+        )
+    if not bool(torch.all(torch.isfinite(m) & (m > 0))):
+        raise ValueError("masses must be finite and positive.")
+
+    if isinstance(T, bool) or not isinstance(T, (float, int)):
+        raise TypeError(f"T must be a float or int, got {type(T).__name__}")
+    T_val = float(T)
+    if not (T_val >= 0.0 and torch.isfinite(torch.tensor(T_val))):
+        raise ValueError("T must be finite and non-negative.")
+
+    if isinstance(replicas, bool) or not isinstance(replicas, int) or replicas < 1:
+        raise ValueError(f"replicas must be an integer >= 1, got {replicas!r}")
+
+    natoms = m.shape[0]
+    std = torch.sqrt((T_val * BOLTZMAN) / m)  # (natoms, 1)
+    noise = torch.randn(
+        (replicas, natoms, 3),
+        device=m.device,
+        dtype=m.dtype,
+        generator=generator,
+    )
+    return noise * std.unsqueeze(0)

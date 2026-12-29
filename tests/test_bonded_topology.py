@@ -106,5 +106,79 @@ def test_bond_atom_order_does_not_matter():
     assert torch.allclose(e_ref.forces, e_rev.forces, atol=1e-12)
 
 
+def test_harmonic_dihedral_branch_and_momentum_torque_conservation():
+    """Harmonic torsion branch (periodicity == 0) matches FD, and all classical terms conserve F and torque."""
+    from fiumd.forces import evaluate_torsion_into
+
+    # 1. Harmonic torsion branch (periodicity == 0) on non-monotonic positions
+    pos = torch.tensor(
+        [[0.1, -0.3, 0.2], [1.6, 0.4, -0.5], [2.8, -0.9, 0.8], [4.1, 0.7, 1.3]],
+        dtype=torch.float64,
+    )
+    k = torch.tensor([3.2], dtype=torch.float64)
+    phi0 = torch.tensor([0.75], dtype=torch.float64)
+    per = torch.tensor([0.0], dtype=torch.float64)
+    pot = torch.empty(1, dtype=torch.float64)
+    forces = torch.empty(1, 4, 3, dtype=torch.float64)
+    evaluate_torsion_into(
+        pot, forces,
+        r12=(pos[0] - pos[1])[None],
+        r23=(pos[1] - pos[2])[None],
+        r34=(pos[2] - pos[3])[None],
+        k=k, phi0=phi0, periodicity=per,
+    )
+    h = 1e-6
+    fd = torch.zeros(4, 3, dtype=torch.float64)
+    for i in range(4):
+        for d in range(3):
+            pp, pm = pos.clone(), pos.clone()
+            pp[i, d] += h
+            pm[i, d] -= h
+            ep, em = torch.empty(1, dtype=torch.float64), torch.empty(1, dtype=torch.float64)
+            fp, fm = torch.empty(1, 4, 3, dtype=torch.float64), torch.empty(1, 4, 3, dtype=torch.float64)
+            evaluate_torsion_into(ep, fp, r12=(pp[0] - pp[1])[None], r23=(pp[1] - pp[2])[None],
+                                  r34=(pp[2] - pp[3])[None], k=k, phi0=phi0, periodicity=per)
+            evaluate_torsion_into(em, fm, r12=(pm[0] - pm[1])[None], r23=(pm[1] - pm[2])[None],
+                                  r34=(pm[2] - pm[3])[None], k=k, phi0=phi0, periodicity=per)
+            fd[i, d] = -(ep[0] - em[0]) / (2 * h)
+    assert float((forces[0] - fd).abs().max()) < 1e-8
+    assert float(forces[0].sum(dim=0).norm()) < 1e-13
+    assert float(torch.cross(pos, forces[0], dim=-1).sum(dim=0).norm()) < 1e-13
+
+    # 2. Net force and net torque vanish for every classical force in vacuum
+    bonds, types, xyz, _ = _case("branched", seed=4)
+    s_vac = system_from_molecule(molecule_from_bonds(bonds, types), ALL_FORCES, side=None)
+    ens = build_ensemble([(s_vac, xyz)])
+    for fname, (_, f) in ens.compute_forces(inplace=False).items():
+        assert float(f.sum(dim=0).norm()) < 1e-12, fname
+        assert float(torch.cross(ens.positions, f, dim=-1).sum(dim=0).norm()) < 1e-12, fname
+
+    # 3. RepulsionCGForce scale and cutoff NaN/invalid guards
+    from fiumd.forces import RepulsionCGForce
+
+    pair_idx = torch.tensor([0], dtype=torch.long)
+    atom_idx = torch.tensor([[0, 1]], dtype=torch.long)
+    sys_idx = torch.tensor([0], dtype=torch.long)
+    atypes = torch.tensor([0, 0], dtype=torch.long)
+    kw = {"coef": torch.tensor([10.0], dtype=torch.float64)}
+    for bad_scale in (0.0, -1.0, float("nan"), float("inf")):
+        try:
+            RepulsionCGForce(pair_idx, atom_idx, sys_idx, None, atypes, kw, scale=bad_scale)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for scale={bad_scale!r}")
+    for bad_cut in (float("nan"), torch.tensor([float("nan")])):
+        try:
+            RepulsionCGForce(pair_idx, atom_idx, sys_idx, None, atypes, {**kw, "cutoff": bad_cut})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for cutoff={bad_cut!r}")
+    # +inf in per-pair cutoff tensor remains allowed (mixed-cutoff batches)
+    rf_inf = RepulsionCGForce(pair_idx, atom_idx, sys_idx, None, atypes, {**kw, "cutoff": torch.tensor([float("inf")])})
+    assert rf_inf.cutoff.shape == (1,)
+
+
 if __name__ == "__main__":
     run_tests(globals())

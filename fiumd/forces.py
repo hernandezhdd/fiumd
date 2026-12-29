@@ -305,6 +305,11 @@ class RepulsionCGForce(Force):
         self.term_to_system = nn.parameter.Buffer(term_to_system, persistent=True)
         self.term_to_param_idx = nn.parameter.Buffer(term_to_param_idx, persistent=True) if term_to_param_idx is not None else None
         self.atom_types = nn.parameter.Buffer(atom_types, persistent=True)
+        if isinstance(scale, bool) or not isinstance(scale, (float, int)):
+            raise TypeError(f"scale must be a float or int, got {type(scale).__name__}")
+        scale = float(scale)
+        if not (scale > 0.0 and torch.isfinite(torch.tensor(scale))):
+            raise ValueError(f"scale must be finite and positive, got {scale}")
         self.scale = scale
 
         if "coef" not in kwarg_params:
@@ -330,13 +335,18 @@ class RepulsionCGForce(Force):
 
         cutoff = kwarg_params.get("cutoff")
         if cutoff is not None:
+            if isinstance(cutoff, bool):
+                raise TypeError("cutoff must be float, int, Tensor, or None, got bool")
             if isinstance(cutoff, (float, int)):
-                if cutoff <= 0:
-                    raise ValueError(f"cutoff must be positive, got {cutoff}")
-                self.cutoff = float(cutoff)
+                cutoff_f = float(cutoff)
+                if cutoff_f != cutoff_f or cutoff_f <= 0:
+                    raise ValueError(f"cutoff must be positive and non-NaN, got {cutoff}")
+                self.cutoff = cutoff_f
             elif isinstance(cutoff, torch.Tensor):
-                if torch.any(cutoff <= 0):
-                    raise ValueError("cutoff values must be positive.")
+                if cutoff.dtype == torch.bool:
+                    raise TypeError("cutoff tensor must be numeric, not bool")
+                if bool(torch.isnan(cutoff).any()) or bool((cutoff <= 0).any()):
+                    raise ValueError("cutoff values must be positive and non-NaN.")
                 if cutoff.ndim == 0:
                     self.cutoff = float(cutoff.item())
                 elif cutoff.shape == (npairs,):
