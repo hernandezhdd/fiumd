@@ -58,10 +58,13 @@ class System(nn.Module):
 
         if box is None:
             self.periodic = False
-            box = torch.zeros(3)                # internal convention: zeros = no box
+            box = torch.zeros(3, dtype=torch.float64)   # internal convention: zeros = no box
         else:
             self.periodic = True
-            box = torch.as_tensor(box)
+            raw_box = torch.as_tensor(box)
+            if raw_box.dtype == torch.bool:
+                raise TypeError("box must be numeric, not bool.")
+            box = torch.as_tensor(box, dtype=torch.float64).detach()
             if box.shape != (3,):
                 raise ValueError(f"box must have shape (3,) (or be None for a non-periodic "
                                  f"system), got {tuple(box.shape)}")

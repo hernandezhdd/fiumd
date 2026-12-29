@@ -54,6 +54,7 @@ class Parameters(nn.Module):
         self.charges = self.charges.to(device)
         self.masses = self.masses.to(device)
         if self.nonbonded_params is not None:
+            self.nonbonded_params["idx"] = self.nonbonded_params["idx"].to(device)
             self.nonbonded_params["map"] = self.nonbonded_params["map"].to(device)
             self.nonbonded_params["params"] = self.nonbonded_params["params"].to(device)
         if self.bond_params is not None:

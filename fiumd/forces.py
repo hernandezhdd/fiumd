@@ -1,4 +1,5 @@
 from __future__ import annotations
+import math
 import torch
 import torch.nn as nn
 import fiumd.systems
@@ -308,7 +309,7 @@ class RepulsionCGForce(Force):
         if isinstance(scale, bool) or not isinstance(scale, (float, int)):
             raise TypeError(f"scale must be a float or int, got {type(scale).__name__}")
         scale = float(scale)
-        if not (scale > 0.0 and torch.isfinite(torch.tensor(scale))):
+        if not (scale > 0.0 and math.isfinite(scale)):
             raise ValueError(f"scale must be finite and positive, got {scale}")
         self.scale = scale
 
@@ -487,7 +488,7 @@ class TorchMDNetForce(Force):
                 f"got shape {tuple(emb.shape)}."
             )
         self.embeddings = nn.parameter.Buffer(emb.to(device=device, dtype=torch.long))
-        self.batch = nn.parameter.Buffer(batch.detach().to(device=device))
+        self.batch = nn.parameter.Buffer(batch.detach().to(device=device, dtype=torch.long))
         nsystems = int(batch.max().item()) + 1 if batch.numel() else 0
         self.charges = self._per_system(charges, "charges", nsystems, device)
         self.spins = self._per_system(spins, "spins", nsystems, device)
@@ -500,7 +501,7 @@ class TorchMDNetForce(Force):
             raise TypeError(
                 f"TorchMDNetForce {name} must be numeric, not bool."
             )
-        t = raw.to(device=device, dtype=self.dtype)
+        t = torch.as_tensor(values, dtype=self.dtype, device=device).detach()
         if t.shape != (nsystems,):
             raise ValueError(
                 f"TorchMDNetForce {name} must have shape ({nsystems},) (one value per system), "
@@ -519,32 +520,33 @@ class TorchMDNetForce(Force):
         return self
 
     def forward(self, ensemble, inplace=True):
-        # Ensure positions require grad and match model dtype
-        pos = ensemble.positions.detach().to(dtype=self.dtype).clone().requires_grad_(True)
+        # Enable autograd explicitly so Force evaluation still works inside torch.no_grad()
+        with torch.enable_grad():
+            pos = ensemble.positions.detach().to(dtype=self.dtype).clone().requires_grad_(True)
 
-        # 1) Forward through model (normal grad tracking); q/s only when set,
-        # so models without these arguments keep working
-        extra = {}
-        if self.charges is not None:
-            extra["q"] = self.charges
-        if self.spins is not None:
-            extra["s"] = self.spins
-        energy, _ = self.model(
-            self.embeddings,
-            pos,
-            self.batch,
-            self.box,
-            **extra,
-        )
+            # 1) Forward through model (normal grad tracking); q/s only when set,
+            # so models without these arguments keep working
+            extra = {}
+            if self.charges is not None:
+                extra["q"] = self.charges
+            if self.spins is not None:
+                extra["s"] = self.spins
+            energy, _ = self.model(
+                self.embeddings,
+                pos,
+                self.batch,
+                self.box,
+                **extra,
+            )
 
-        # 2) Compute forces as negative gradient w.r.t. positions
-        forces = -torch.autograd.grad(
-            energy,
-            pos,
-            grad_outputs=torch.ones_like(energy),
-            create_graph=False,
-            retain_graph=False,
-        )[0]
+            # 2) Compute forces as negative gradient w.r.t. positions
+            forces = -torch.autograd.grad(
+                energy,
+                pos,
+                grad_outputs=torch.ones_like(energy),
+                create_graph=False,
+                retain_graph=False,
+            )[0]
 
         # 3) Accumulate into the ensemble
         energy = energy.detach().reshape(ensemble.nsystems).to(dtype=ensemble.energy.dtype)
@@ -630,7 +632,6 @@ class ExternalNNPForce(Force):
 
     def forward(self, ensemble, inplace=True):
         model_dtype = self.dtype or ensemble.dtype
-        pos = ensemble.positions.detach().to(dtype=model_dtype).clone().requires_grad_(True)
         box = (
             None
             if ensemble._box_vectors is None
@@ -638,20 +639,24 @@ class ExternalNNPForce(Force):
         )
         batch = ensemble.atom_to_system
 
-        if self.returns_forces:
-            energy, forces = self.model(pos, batch, box)
-        else:
-            energy = self.model(pos, batch, box)
-            if energy.requires_grad:
-                forces = -torch.autograd.grad(
-                    energy,
-                    pos,
-                    grad_outputs=torch.ones_like(energy),
-                    create_graph=False,
-                    retain_graph=False,
-                )[0]
+        # Enable autograd explicitly when forces come from -dE/dR so torch.no_grad()
+        # does not silently zero out forces.
+        with torch.enable_grad():
+            pos = ensemble.positions.detach().to(dtype=model_dtype).clone().requires_grad_(True)
+            if self.returns_forces:
+                energy, forces = self.model(pos, batch, box)
             else:
-                forces = torch.zeros_like(pos)
+                energy = self.model(pos, batch, box)
+                if energy.requires_grad:
+                    forces = -torch.autograd.grad(
+                        energy,
+                        pos,
+                        grad_outputs=torch.ones_like(energy),
+                        create_graph=False,
+                        retain_graph=False,
+                    )[0]
+                else:
+                    forces = torch.zeros_like(pos)
 
         energy = energy.detach().reshape(ensemble.nsystems).to(dtype=ensemble.energy.dtype)
         forces = forces.detach().to(dtype=ensemble.forces.dtype)

@@ -319,5 +319,75 @@ def test_cuda_device_migration_end_to_end():
     assert ens.positions.device.type == "cpu" and torch.isfinite(ens.positions).all()
 
 
+def test_nnp_autograd_works_inside_torch_no_grad_and_inplace_false_isolation():
+    """TorchMDNetForce and ExternalNNPForce compute non-zero forces even inside torch.no_grad()."""
+    for kind in ("torchmdnet", "external_module", "external_callable"):
+        ens = _make_mixed_ensemble(dtype=torch.float64, nnp_kind=kind)
+        ens.compute_forces(inplace=True)
+        ref_e = ens.energy.clone()
+        ref_f = ens.forces.clone()
+
+        # Calling inside torch.no_grad() must reproduce exact energy and forces
+        with torch.no_grad():
+            ens.compute_forces(inplace=True)
+            assert torch.allclose(ens.energy, ref_e, atol=1e-13, rtol=1e-13), kind
+            assert torch.allclose(ens.forces, ref_f, atol=1e-13, rtol=1e-13), kind
+
+            # inplace=False must not mutate ensemble.energy / ensemble.forces and must sum to total
+            sentinel_e = ens.energy.clone()
+            sentinel_f = ens.forces.clone()
+            ens.energy.fill_(999.0)
+            ens.forces.fill_(999.0)
+            out = ens.compute_forces(inplace=False)
+            assert torch.all(ens.energy == 999.0) and torch.all(ens.forces == 999.0)
+            sum_e = sum(e for e, _ in out.values())
+            sum_f = sum(f for _, f in out.values())
+            assert torch.allclose(sum_e, sentinel_e, atol=1e-13, rtol=1e-13), kind
+            assert torch.allclose(sum_f, sentinel_f, atol=1e-13, rtol=1e-13), kind
+
+
+def test_python_list_inputs_preserve_float64_and_apply_refreshes_pair_geometry():
+    """Python list box/set_box/nnp_charges preserve float64 precision; .double() refreshes pair geometry."""
+    from _helpers import FakeFF, chain
+    from fiumd.parameters import Parameters
+    from fiumd.systems import System
+
+    side_val = 35.12345678901234
+    q_val = 1.123456789012345
+    mol, xyz = chain(6, 9)
+    params = Parameters(FakeFF(), mol, ["Bonds", "RepulsionCG"], precision=torch.float64)
+    sys_obj = System(molecule=mol, force_terms=["BondForce", "RepulsionCGForce"],
+                     params=params, box=[side_val, side_val, side_val], cutoff=10.0)
+    nnp = _MockTorchMDNet(cutoff_upper=12.0)
+    ens = Ensemble(
+        [sys_obj],
+        device="cpu",
+        dtype=torch.float64,
+        nnp_model=nnp,
+        nnp_embeddings=torch.ones(6, dtype=torch.long),
+        nnp_charges=[q_val],
+    )
+    assert abs(float(ens.box[0, 0]) - side_val) < 1e-14
+    assert abs(float(ens.force_modules[-1].charges[0]) - q_val) < 1e-14
+
+    new_side = 42.98765432109876
+    ens.set_box([[new_side, new_side, new_side]])
+    assert abs(float(ens.box[0, 0]) - new_side) < 1e-14
+
+    # .double() refreshes pair geometry automatically so compute_forces() works directly
+    ens32 = _make_mixed_ensemble(dtype=torch.float32, nnp_kind=None)
+    ens32.double()
+    ens32.compute_forces()
+    assert ens32.pairs_distances.dtype == torch.float64
+    assert torch.isfinite(ens32.energy).all() and torch.isfinite(ens32.forces).all()
+
+    # Parameters.to_() also moves nonbonded_params["idx"]
+    if torch.cuda.is_available():
+        params.to_("cuda")
+        assert params.nonbonded_params["idx"].device.type == "cuda"
+        params.to_("cpu")
+        assert params.nonbonded_params["idx"].device.type == "cpu"
+
+
 if __name__ == "__main__":
     run_tests(globals())

@@ -237,6 +237,8 @@ class Ensemble(nn.Module):
         self.device = self.positions.device
         self.dtype = self.positions.dtype
         self.inv_masses.copy_(1.0 / self.masses)
+        if self._positions_set and self.positions.device.type != "meta":
+            self._update_pairs_geometry_()
         return self
 
     def nonperiodic_mask(self, term_to_system: torch.Tensor):
@@ -617,7 +619,10 @@ class Ensemble(nn.Module):
         before mutating state, then updates the per-pair box, NNP box, and
         (if positions have been set) pairwise geometry and forces.
         """
-        box = torch.as_tensor(box).detach().to(self.device, self.dtype)
+        raw_box = torch.as_tensor(box)
+        if raw_box.dtype == torch.bool:
+            raise TypeError("set_box: box must be numeric, not bool.")
+        box = torch.as_tensor(box, dtype=self.dtype, device=self.device).detach()
         if box.shape != self.box.shape:
             raise ValueError(f"Expected shape {tuple(self.box.shape)}, got {tuple(box.shape)}")
         if bool((box[~self.periodic] != 0).any()) or not bool(

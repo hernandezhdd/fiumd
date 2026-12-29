@@ -1,3 +1,4 @@
+import math
 import torch
 import torch.nn as nn
 import fiumd
@@ -601,7 +602,7 @@ def maxwell_boltzmann(masses, T, replicas=1, generator: torch.Generator | None =
     if isinstance(T, bool) or not isinstance(T, (float, int)):
         raise TypeError(f"T must be a float or int, got {type(T).__name__}")
     T_val = float(T)
-    if not (T_val >= 0.0 and torch.isfinite(torch.tensor(T_val))):
+    if not (T_val >= 0.0 and math.isfinite(T_val)):
         raise ValueError("T must be finite and non-negative.")
 
     if isinstance(replicas, bool) or not isinstance(replicas, int) or replicas < 1:
