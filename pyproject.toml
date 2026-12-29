@@ -20,14 +20,15 @@ classifiers = [
     "Programming Language :: Python :: 3",
 ]
 dependencies = [
-    "pyyaml",
-    "tqdm",
-    "moleculekit",
-    "pandas",
-    "networkx",
-    "scipy", 
-    "torch",
-    "torchmd-net"
+    "numpy>=1.24,<3",
+    "pyyaml>=6.0",
+    "tqdm>=4.60",
+    "moleculekit>=1.0",
+    "parmed>=4.0",
+    "networkx>=3.0",
+    "scipy>=1.10",
+    "torch>=2.5",
+    "torchmd-net>=2.0,<4",
 ]
 
 [project.urls]

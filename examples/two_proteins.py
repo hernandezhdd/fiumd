@@ -79,10 +79,11 @@ def main():
     thermostat = LangevinThermostat(gamma=1.0, temperature=torch.tensor(temps, dtype=dtype, device=device),
                                     dt=dt, ensemble=ensemble).to(device).eval()
 
+    report_every = max(1, args.steps // 10)
     for step in range(1, args.steps + 1):
         verlet()
         thermostat()
-        if step % (args.steps // 10) == 0:
+        if step % report_every == 0 or step == args.steps:
             ekin = 0.5 * (masses * ensemble.velocities ** 2).sum(-1)
             t_kin = [float(2 * e.sum() / (3 * len(e) * BOLTZMANN))
                      for e in ensemble.split_by_system(ekin)]

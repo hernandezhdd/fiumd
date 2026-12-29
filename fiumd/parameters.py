@@ -501,12 +501,6 @@ class Parameters(nn.Module):
             self.nonbonded_params["params"][:, 0], self.nonbonded_params["params"][:, 1]
         )
 
-    def get_AB_14(self):
-        return calculate_AB(
-            self.nonbonded_14_params["params"][:, 0],
-            self.nonbonded_14_params["params"][:, 1],
-        )
-
     def attrs_info(self):
         fiumd.utils.attrs_info(self)
 
@@ -523,12 +517,6 @@ def calculate_AB(sigma, epsilon):
     A = eps_table * 4 * sigma_table * sigma_table
     # del eps_table, sigma_table
     return A, B
-
-
-def get_sigma_epsilon(Adiag, Bdiag):
-    sigma = 1 / (Bdiag / Adiag) ** (1 / 6)
-    epsilon = Bdiag / (4 * sigma**6)
-    return sigma, epsilon
 
 
 def detect_improper_center(indexes, graph):

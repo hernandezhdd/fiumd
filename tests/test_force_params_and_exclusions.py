@@ -335,5 +335,50 @@ def test_parameters_preserves_float64_precision():
     assert p_empty14.nonbonded_14_params["params"].dtype == torch.float64
 
 
+def test_yaml_forcefield_uses_safe_load_and_get_14():
+    """YamlForcefield loads valid YAML safely via yaml.safe_load and rejects Python object tags."""
+    from pathlib import Path
+    import tempfile
+    import yaml
+    from fiumd.forcefields.ff_yaml import YamlForcefield
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        valid_yaml = tmp_path / "ff.yaml"
+        valid_yaml.write_text(
+            "atomtypes: [CAA]\n"
+            "masses:\n"
+            "  CAA: 12.0\n"
+            "lj:\n"
+            "  CAA:\n"
+            "    sigma: 4.0\n"
+            "    epsilon: 0.3\n"
+            "    sigma14: 3.8\n"
+            "    epsilon14: 0.2\n"
+            "dihedrals:\n"
+            "  (CAA, CAA, CAA, CAA):\n"
+            "    scnb: 2.0\n"
+            "    scee: 1.2\n"
+            "    terms:\n"
+            "      - {phi_k: 0.5, phase: 0.0, per: 1}\n",
+            encoding="utf-8",
+        )
+        ff = YamlForcefield(None, str(valid_yaml))
+        assert ff.get_LJ("CAA") == (4.0, 0.3)
+        assert ff.get_14("CAA", "CAA", "CAA", "CAA") == (2.0, 1.2, 3.8, 0.2, 3.8, 0.2)
+
+        unsafe_yaml = tmp_path / "unsafe.yaml"
+        unsafe_yaml.write_text(
+            "exploit: !!python/object/apply:os.system ['echo should-not-run']\n",
+            encoding="utf-8",
+        )
+        try:
+            YamlForcefield(None, str(unsafe_yaml))
+        except yaml.YAMLError:
+            pass
+        else:
+            raise AssertionError("expected yaml.YAMLError on unsafe YAML tag")
+
+
 if __name__ == "__main__":
     run_tests(globals())
