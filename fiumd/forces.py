@@ -172,9 +172,7 @@ class BondForce(Force):
 
         self.r0 = nn.parameter.Buffer(kwarg_params['params'][:, 1], persistent=True)
         self.k = nn.parameter.Buffer(kwarg_params['params'][:, 0], persistent=True)
-        # self.inplace = inplace
-        # self.explicit_forces = explicit_forces
-        
+
         # Temporary buffers (non-persistent) matching parameter device and dtype
         nterms = self.global_atom_idx.shape[0]
         buf_device = self.k.device
@@ -459,8 +457,25 @@ class TorchMDNetForce(Force):
         spins=None,
     ):
         """
-        charges, spins : optional per-system total charge q and spin s, shape
-            (nsystems,). Distinct from per-atom ``Parameters.charges``.
+        Wrap a TorchMD-Net model as a batched FiuMD ``Force`` term.
+
+        Parameters
+        ----------
+        model : nn.Module
+            TorchMD-Net energy model taking ``(embeddings, pos, batch, box, ...)``.
+        embeddings : array-like or torch.Tensor
+            1-D integer bead/atomic embedding IDs of shape ``(total_atoms,)``.
+        batch : torch.Tensor
+            1-D integer tensor of shape ``(total_atoms,)`` mapping atoms to systems.
+        dtype : torch.dtype, optional
+            Floating-point precision for model evaluation (default: ``torch.float32``).
+        device : str or torch.device, optional
+            Target device for model and buffers (default: ``"cpu"``).
+        box : torch.Tensor or None, optional
+            Per-system diagonal box matrices of shape ``(nsystems, 3, 3)``, or ``None``.
+        charges, spins : array-like or torch.Tensor, optional
+            Per-system total molecular charge ``q`` and spin ``s``, shape
+            ``(nsystems,)``. Distinct from per-atom ``Parameters.charges``.
             Passed to the model as ``q``/``s`` only when given (TensorNet uses
             ``q`` as a molecule-wise property and ignores ``s``; other
             TorchMD-Net models ignore them unless supported).
@@ -766,20 +781,7 @@ class DihedralForce(Force):
     def methods_info(self):
         fiumd.utils.methods_info(self)
 
-# def requires_grad_positions(force_fn: Force):
-#     def wrapper(ensemble, *args, **kwargs):
-#         # 1. Turn on gradient tracking
-#         ensemble.positions.requires_grad_(True)
-        
-#         # 2. Call the force function
-#         result = force_fn(ensemble, *args, **kwargs)
 
-#         # 3. Detach to allow in-place MD integration
-#         ensemble.positions = ensemble.positions.detach()
-
-#         return result
-#     return wrapper
-        
 def evaluate_torsion_into(
     pot: torch.Tensor,
     forces: torch.Tensor,  # shape (n_terms, 4, 3)

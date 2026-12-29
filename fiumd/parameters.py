@@ -177,9 +177,6 @@ class Parameters(nn.Module):
         if "1-4" in terms and len(mol.dihedrals):
             self.nonbonded_14_params = self._make_14(mol, ff)
 
-    # def _make_charges(self, ff, atomtypes):
-    #     return torch.tensor([ff.get_charge(at) for at in atomtypes])
-
     def _make_nonbonded(self, mol, ff, uqatomtypes):
         nonbonded = {"idx": [], "map": [], "params": {}}
         k = 0
@@ -239,8 +236,6 @@ class Parameters(nn.Module):
 
         k = 0
         for i, aa in enumerate(uqangles):
-            # at = mol.atomtype[aa]
-            # terminals = sorted([at[0], at[2]])
             at_t = tuple(mol.atomtype[aa])
             if at_t not in angles["params"]:
                 angles["params"][at_t] = [k, ff.get_angle(*at_t)]
@@ -417,14 +412,6 @@ class Parameters(nn.Module):
             )
             atype.sigma = sigma[i]
             atype.epsilon = epsilon[i]
-            # if idx in self.idx14:
-            #     idx14 = np.where(self.idx14.cpu() == idx)[0][0]
-            #     A = float(self.nonbonded_14_params[idx14, 0].cpu())
-            #     B = float(self.nonbonded_14_params[idx14, 1].cpu())
-            #     sigma_14, epsilon_14 = get_sigma_epsilon(A, B)
-            #     atype.sigma_14 = np.round(sigma_14, 4)
-            #     atype.epsilon_14 = np.round(epsilon_14, 4)
-            # else:
             # OpenMM <NonbondedForce> cannot handle distinct 1-4 sigma and epsilon parameters
             atype.sigma_14 = sigma[i]
             atype.epsilon_14 = epsilon[i]
@@ -529,7 +516,6 @@ def calculate_AB(sigma, epsilon):
     sigma_table = sigma_table**6
     B = eps_table * 4 * sigma_table
     A = eps_table * 4 * sigma_table * sigma_table
-    # del eps_table, sigma_table
     return A, B
 
 

@@ -2,13 +2,8 @@ import math
 import warnings
 import torch
 import torch.nn as nn
-# from fiumd.forces import Force
 import fiumd.forces
-import fiumd.systems
 import fiumd.utils
-import numpy as np
-from typing import Type
-import inspect
 
 class Ensemble(nn.Module):    
     """
@@ -82,6 +77,13 @@ class Ensemble(nn.Module):
     pairs_relative_positions, pairs_distances, pairs_unitvec : torch.Tensor
         Buffers for pairwise geometry used in force calculations.
     
+    Properties:
+    -----------
+    centers_of_mass : torch.Tensor
+        Center of mass for each system, shape (nsystems, 3).
+    centers_of_geom : torch.Tensor
+        Center of geometry for each system, shape (nsystems, 3).
+
     Methods:
     --------
     set_positions(tensor)
@@ -90,10 +92,6 @@ class Ensemble(nn.Module):
         Set new velocities while enforcing device/dtype.
     set_box(tensor)
         Set new box dimensions per system.
-    centers_of_mass()
-        Compute center of mass for each system.
-    centers_of_geom()
-        Compute center of geometry for each system.
     split_by_system(tensor)
         Split a global tensor (shape: [total_atoms, ...]) into per-system chunks.
     reduce_by_system(tensor, reduce_fn, **kwargs)
@@ -219,9 +217,6 @@ class Ensemble(nn.Module):
             torch.empty((self.n_pairs, 3), device=self.device, dtype=self.dtype),
             persistent=False,
         )
-        
-
-        # self.nl_builder = fiumd.neighbours.NeighbourListBuilder(n_pairs=self.n_pairs, cutoff=cutoff, device=self.device, dtype=self.dtype)
 
         self.force_modules = nn.ModuleList(self._build_force_terms())
         self._check_cutoffs_vs_box()
@@ -581,7 +576,7 @@ class Ensemble(nn.Module):
         Parameters
         ----------
         inplace : bool
-            If True, updates ensemble.force and ensemble.energy in-place.
+            If True, updates ensemble.forces and ensemble.energy in-place.
             If False, returns a dict of results for each force term.
     
         Returns
@@ -710,7 +705,7 @@ class Ensemble(nn.Module):
 
     def zero_energy_(self):
         """
-        Zeros the force tensor in-place.
+        Zeros the energy tensor in-place.
         """
         self.energy.zero_()
 
@@ -738,7 +733,7 @@ class Ensemble(nn.Module):
         Args:
             tensor (torch.Tensor): Tensor of shape (total_atoms, ...), stacked across systems.
             reduce_fn (callable): Function like torch.mean, torch.sum, or a custom reduction.
-            **kwargs: Extra keyword arguments passed to reduce_fn (e.g., dim=1).
+            **kwargs: Extra keyword arguments passed to reduce_fn (e.g., dim=0).
     
         Returns:
             torch.Tensor: Shape (nsystems, ...) with reduced values per system.
@@ -860,21 +855,23 @@ def match_pair_indices(unique_pairs: torch.Tensor,
 
 def local_to_global_idxs(local_pair_lists, natoms_per_system, device="cpu"):
     """
-    Convert local atom pair indices (per system) to global indices.
-    
+    Convert per-system local atom (or parameter) index tensors to global indices.
+
     Parameters
     ----------
     local_pair_lists : list of torch.Tensor
-        Each tensor has shape (n_pairs_in_system, 2), with local atom indices.
-    natoms_per_system : list or torch.Tensor
-        Number of atoms in each system, len = nsystems.
+        Per-system local index tensors of shape ``(n_terms_in_system, ...)``.
+    natoms_per_system : torch.Tensor
+        Number of atoms (or parameters) in each system, length ``nsystems``.
+    device : str or torch.device, optional
+        Target device for the returned tensors (default: ``"cpu"``).
 
     Returns
     -------
-    global_pair_idx : torch.Tensor
-        Shape (total_pairs, 2), global atom indices.
-    pair_to_system : torch.Tensor
-        Shape (total_pairs,), maps each pair to its system index.
+    global_idx : torch.Tensor
+        Shape ``(total_terms, ...)``, offset global indices.
+    term_to_system : torch.Tensor
+        Shape ``(total_terms,)``, maps each entry to its system index.
     """
     atom_offsets = torch.cumsum(torch.cat([natoms_per_system.new_zeros(1), natoms_per_system[:-1]]), dim=0).to(device)
 

@@ -18,7 +18,7 @@ def load_parmed_parameters(fname):
 
     Examples
     --------
-    >>> prm = loadParameters(join(home(dataDir='thrombin-ligand-amber'), 'structure.prmtop'))
+    >>> prm = load_parmed_parameters('structure.prmtop')
     """
     import parmed
 

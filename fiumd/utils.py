@@ -36,7 +36,6 @@ def minimum_image_(delta: torch.Tensor, box: torch.Tensor, offset: torch.Tensor,
 
 
 def attrs_info(module):
-    import inspect
     import torch.nn as nn
 
     print("=== Attributes ===\n")
@@ -44,7 +43,6 @@ def attrs_info(module):
     attrs = [
         attr for attr in dir(module)
         if not attr.startswith("_") and not callable(getattr(module, attr))
-        # if not callable(getattr(module, attr))
     ]
     attrs.sort()
     max_attr_len = max((len(attr) for attr in attrs), default=0)
@@ -81,7 +79,6 @@ def methods_info(module):
     print("\n=== Public Methods ===")
     print("\n• Inherits all methods from nn.Module (e.g., `.to()`, `.eval()`, etc.)")
 
-    cls = module.__class__
     base_methods = set(dir(nn.Module))
     own_methods = [
         (name, getattr(module, name))
@@ -113,7 +110,7 @@ def methods_info(module):
         
             print(f"\n• {name}{params}")
             if return_str:
-                print(f"    Returns{return_str}")
+                print(f"    Returns {return_str}")
             if doc_summary:
                 print(f"    {doc_summary}")
 
