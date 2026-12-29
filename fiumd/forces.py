@@ -168,7 +168,10 @@ class BondForce(Force):
 
         self.global_atom_idx = nn.parameter.Buffer(global_atom_idx, persistent=True)
         self.term_to_system = nn.parameter.Buffer(term_to_system, persistent=True)
-        self.term_to_param_idx = nn.parameter.Buffer(term_to_param_idx, persistent=True) if term_to_param_idx is not None else None
+        self.term_to_param_idx = (
+            nn.parameter.Buffer(term_to_param_idx, persistent=True)
+            if term_to_param_idx is not None else None
+        )
 
         self.r0 = nn.parameter.Buffer(kwarg_params['params'][:, 1], persistent=True)
         self.k = nn.parameter.Buffer(kwarg_params['params'][:, 0], persistent=True)
@@ -302,7 +305,10 @@ class RepulsionCGForce(Force):
         self.term_to_pair = nn.parameter.Buffer(term_to_pair, persistent=True)
         self.global_atom_idx = nn.parameter.Buffer(global_atom_idx, persistent=True)
         self.term_to_system = nn.parameter.Buffer(term_to_system, persistent=True)
-        self.term_to_param_idx = nn.parameter.Buffer(term_to_param_idx, persistent=True) if term_to_param_idx is not None else None
+        self.term_to_param_idx = (
+            nn.parameter.Buffer(term_to_param_idx, persistent=True)
+            if term_to_param_idx is not None else None
+        )
         self.atom_types = nn.parameter.Buffer(atom_types, persistent=True)
         if isinstance(scale, bool) or not isinstance(scale, (float, int)):
             raise TypeError(f"scale must be a float or int, got {type(scale).__name__}")
@@ -714,7 +720,10 @@ class DihedralForce(Force):
 
         self.global_atom_idx = nn.parameter.Buffer(global_atom_idx, persistent=True)
         self.term_to_system = nn.parameter.Buffer(term_to_system, persistent=True)
-        self.term_to_param_idx = nn.parameter.Buffer(term_to_param_idx, persistent=True) if term_to_param_idx is not None else None
+        self.term_to_param_idx = (
+            nn.parameter.Buffer(term_to_param_idx, persistent=True)
+            if term_to_param_idx is not None else None
+        )
 
         self.k = nn.parameter.Buffer(kwarg_params['params'][:, 0], persistent=True)
         self.phi0 = nn.parameter.Buffer(kwarg_params['params'][:, 1], persistent=True)
@@ -728,7 +737,10 @@ class DihedralForce(Force):
         self.forces = nn.parameter.Buffer(torch.empty((nterms, 4, 3), device=buf_device, dtype=buf_dtype), persistent=False)
         # Bond vectors [r_a - r_b, r_b - r_c, r_c - r_d] of each dihedral
         self.vecs = nn.parameter.Buffer(torch.empty((nterms, 3, 3), device=buf_device, dtype=buf_dtype), persistent=False)
-        self._pbc_offset = nn.parameter.Buffer(torch.empty((nterms, 3, 3), device=buf_device, dtype=buf_dtype), persistent=False)
+        self._pbc_offset = nn.parameter.Buffer(
+            torch.empty((nterms, 3, 3), device=buf_device, dtype=buf_dtype),
+            persistent=False,
+        )
 
 
     @classmethod
