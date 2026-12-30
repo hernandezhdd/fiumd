@@ -8,7 +8,7 @@ conservation ΔE(t) per system.
 Checks:
   1. Heterogeneous batch vs. isolated FiuMD (B=1) over `--steps` Velocity Verlet
      steps in float64, with per-system timesteps (default 1.0 fs for cln/trp,
-     0.5 fs for villin/a3d) and spatially overlapping starting positions.
+     0.5 fs for bbl/lambda) and spatially overlapping starting positions.
   2. Max atomic displacement across all systems <= THRESHOLD (1e-8 Å).
   3. Total energy conservation ΔE(t) = E_tot(t) - E_tot(0) per system (both
      absolute kcal/mol and normalized kcal/mol/bead), plus batched vs. isolated
@@ -44,9 +44,9 @@ from amaro_common import (
     write_json,
 )
 
-DEFAULT_DT_SPEC = "cln:1.0,trp:1.0,villin:0.5,a3d:0.5"
-DEFAULT_TEMP_SPEC = "cln:300,trp:340,villin:380,a3d:420"
-PERIODIC_BOXES = {"cln": 60.0, "trp": 65.0, "villin": 80.0, "a3d": 100.0}
+DEFAULT_DT_SPEC = "cln:1.0,trp:1.0,bbl:0.5,lambda:0.5"
+DEFAULT_TEMP_SPEC = "cln:300,trp:340,bbl:380,lambda:420"
+PERIODIC_BOXES = {"cln": 60.0, "trp": 65.0, "bbl": 80.0, "lambda": 85.0}
 
 # Small coordinate noise (Å) around minimized geometry so replicas are distinct without clashes
 POSITION_NOISE = 0.05
@@ -281,10 +281,10 @@ def summarize_and_check(box_set, res, composition, dt_arr, temps, steps):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--composition", default="cln:4,trp:4,villin:2,a3d:2")
+    p.add_argument("--composition", default="cln:4,trp:4,bbl:2,lambda:2")
     p.add_argument("--boxes", nargs="+", choices=["vacuum", "periodic", "mixed"], default=["vacuum"])
     p.add_argument("--steps", type=int, default=1000)
-    p.add_argument("--dts", default=DEFAULT_DT_SPEC, help="Per-species dt in fs, e.g. cln:1.0,villin:0.5")
+    p.add_argument("--dts", default=DEFAULT_DT_SPEC, help="Per-species dt in fs, e.g. cln:1.0,bbl:0.5")
     p.add_argument("--dt", type=float, default=1.0, help="Default dt in fs")
     p.add_argument("--temps", default=DEFAULT_TEMP_SPEC, help="Initial Maxwell-Boltzmann T (K) per species")
     p.add_argument("--temp", type=float, default=300.0, help="Default initial T (K)")

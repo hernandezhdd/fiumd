@@ -6,8 +6,8 @@ zero classical pairs), and adds a separate torch.cuda.Event profiling pass
 splitting each MD step into NNP forward+backward, Velocity Verlet updates, and
 Langevin thermostat updates.
 
-For M systems (k = M/4 replicas per species: cln, trp, villin, a3d):
-  het        one heterogeneous FiuMD ensemble with cln:k,trp:k,villin:k,a3d:k
+For M systems (k = M/4 replicas per species: cln, trp, bbl, lambda):
+  het        one heterogeneous FiuMD ensemble with cln:k,trp:k,bbl:k,lambda:k
   fiumd_seq  four sequential homogeneous FiuMD ensembles of k replicas each
              (wall times summed, peak VRAM = max of the four)
 """

@@ -9,13 +9,13 @@ FiuMD runs at the same target temperatures.
 
 Modes:
   default        1 heterogeneous batch with 4 distinct temperatures
-                 (cln:300, trp:340, villin:380, a3d:420 K) plus 4 homogeneous
+                 (cln:300, trp:340, bbl:380, lambda:420 K) plus 4 homogeneous
                  reference runs (one per protein at its matching temperature).
   --latin_square 4 heterogeneous batches rotating the 4 temperatures across all
                  4 proteins (full 4x4 temperature ladder, matching Fig. 5), plus
                  optional --with_homogeneous for all 16 homogeneous references.
 
-Outputs under paper/results/amaro/nvt/:
+Outputs under paper/results/v0.2/amaro/nvt/:
   config.json
   amaro_nvt_<run_name>.npz       per-run time series (temp, epot, rg, rmsd)
   amaro_nvt_summary.csv          statistical summary (block SEM, bootstrap sigma,
@@ -35,6 +35,7 @@ import torch
 from scipy.stats import gamma as gamma_dist, kstest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from heterogeneous_ensemble import runtime_info, set_numerics
 from amaro_common import (
     BOLTZMANN,
     DEFAULT_DATOS_DIR,
@@ -52,15 +53,14 @@ from amaro_common import (
     write_json,
 )
 
-DEFAULT_TEMP_SPEC = "cln:300,trp:340,villin:380,a3d:420"
+DEFAULT_TEMP_SPEC = "cln:300,trp:340,bbl:380,lambda:420"
 LATIN_SQUARE_TEMPS = [
-    "cln:300,trp:340,villin:380,a3d:420",
-    "cln:340,trp:380,villin:420,a3d:300",
-    "cln:380,trp:420,villin:300,a3d:340",
-    "cln:420,trp:300,villin:340,a3d:380",
+    "cln:300,trp:340,bbl:380,lambda:420",
+    "cln:340,trp:380,bbl:420,lambda:300",
+    "cln:380,trp:420,bbl:300,lambda:340",
+    "cln:420,trp:300,bbl:340,lambda:380",
 ]
 
-POSITION_NOISE = 0.05  # Å
 N_BOOT = 2000
 MIN_BLOCKS = 8
 
@@ -96,12 +96,16 @@ def radius_of_gyration(coords: np.ndarray, masses: np.ndarray) -> float:
 
 
 def make_initial_state(commons: dict, composition: list[str], temps: np.ndarray, seed: int):
-    rng = np.random.default_rng(seed)
     pos_list = []
     vel_list = []
+    count = {}
     for key, temp in zip(composition, temps):
+        # the state depends only on (seed, protein, T, replica), so the mixed and
+        # the homogeneous runs start from the same one
+        replica = count.get(key, 0)
+        count[key] = replica + 1
+        rng = np.random.default_rng([seed, SPECIES_ORDER.index(key), int(round(temp)), replica])
         q = commons[key]["coords"].copy()
-        q = q + rng.normal(0.0, POSITION_NOISE, q.shape)
         q = q - q.mean(axis=0, keepdims=True)
         pos_list.append(torch.from_numpy(q))
 
@@ -126,15 +130,15 @@ def block_sem(x: np.ndarray, frame_ps: float, block_ps: float) -> tuple[float, i
 
 
 def block_mean(x: np.ndarray, frame_ps: float, plateau_ps: tuple[float, ...]) -> tuple[float, float]:
-    sems = [block_sem(x, frame_ps, b) for b in plateau_ps if b >= frame_ps - 1e-9]
-    valid = [s for s, n in sems if n >= MIN_BLOCKS and np.isfinite(s)]
-    if not valid:
-        # Fall back to frame-level / replica-level SEM when trajectory is short
-        rep_means = x.mean(axis=0)
-        if rep_means.size >= 2:
-            return float(x.mean()), float(rep_means.std(ddof=1) / np.sqrt(rep_means.size))
-        return float(x.mean()), float(x.std(ddof=1) / np.sqrt(x.size))
-    return float(x.mean()), float(max(valid))
+    """Mean and its error: the largest SEM over the plateau block lengths."""
+    sems = []
+    for block_ps in plateau_ps:
+        sem, n = block_sem(x, frame_ps, block_ps)
+        if n < MIN_BLOCKS:
+            raise RuntimeError(f"blocks of {block_ps} ps leave {n} blocks, fewer than {MIN_BLOCKS}: "
+                               "use a longer run or shorter --plateau_ps")
+        sems.append(sem)
+    return float(x.mean()), float(max(sems))
 
 
 def tau_int(x: np.ndarray, frame_ps: float) -> float:
@@ -175,6 +179,7 @@ def run_nvt_trajectory(
     steps: int,
     save_every: int,
     seed: int,
+    state_seed: int,
     outdir: Path,
     resume: bool,
 ) -> Path:
@@ -187,7 +192,7 @@ def run_nvt_trajectory(
     if device.type == "cuda":
         torch.cuda.manual_seed_all(seed)
 
-    pos_list, vel_flat = make_initial_state(commons, composition, temps, seed)
+    pos_list, vel_flat = make_initial_state(commons, composition, temps, state_seed)
     eng = build_amaro_fiumd(
         commons,
         composition,
@@ -400,16 +405,16 @@ def print_summary(stats: list[dict]):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--composition", default="cln:4,trp:4,villin:4,a3d:4")
+    p.add_argument("--composition", default="cln:8,trp:8,bbl:8,lambda:8")
     p.add_argument("--temps", default=DEFAULT_TEMP_SPEC, help="Target temperatures (K) per species")
     p.add_argument("--latin_square", action="store_true", help="Run all 4 rotated temperature assignments (4x4 ladder)")
     p.add_argument("--skip_homogeneous", action="store_true", help="Skip isolated homogeneous reference runs")
-    p.add_argument("--steps", type=int, default=20000, help="MD steps per run (20000 = 20 ps at dt=1 fs)")
-    p.add_argument("--dt", type=float, default=1.0, help="Timestep (fs)")
+    p.add_argument("--steps", type=int, default=100000, help="MD steps per run (100000 = 200 ps at dt=2 fs)")
+    p.add_argument("--dt", type=float, default=2.0, help="Timestep (fs)")
     p.add_argument("--gamma", type=float, default=1.0, help="Langevin friction (ps^-1)")
     p.add_argument("--save_every", type=int, default=50, help="Record observables every N steps")
-    p.add_argument("--discard_ps", type=float, default=5.0, help="Equilibration time (ps) discarded in analysis")
-    p.add_argument("--plateau_ps", type=float, nargs="+", default=[1.0, 2.0, 3.0], help="Block lengths (ps) for SEM")
+    p.add_argument("--discard_ps", type=float, default=50.0, help="Equilibration time (ps) discarded in analysis")
+    p.add_argument("--plateau_ps", type=float, nargs="+", default=[5.0, 10.0, 15.0], help="Block lengths (ps) for SEM")
     p.add_argument("--precision", choices=list(PRECISIONS), default="float32")
     p.add_argument("--max_num_neighbors", type=int, default=128)
     p.add_argument("--seed", type=int, default=0)
@@ -419,6 +424,7 @@ def main():
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = p.parse_args()
 
+    set_numerics()
     device = torch.device(args.device)
     dtype = PRECISIONS[args.precision]
     composition = parse_composition(args.composition)
@@ -442,7 +448,7 @@ def main():
             extra={
                 "species_counts": counts,
                 "total_beads": sum(int(commons[k]["mol"].numAtoms) for k in composition),
-                "position_noise_A": POSITION_NOISE,
+                "numerics": runtime_info(),
             },
         ),
     )
@@ -475,6 +481,7 @@ def main():
             steps=args.steps,
             save_every=args.save_every,
             seed=args.seed + run_idx * 100,
+            state_seed=args.seed,
             outdir=outdir,
             resume=args.resume,
         )
@@ -504,6 +511,7 @@ def main():
                 steps=args.steps,
                 save_every=args.save_every,
                 seed=args.seed + 10000 + h_idx * 100,
+                state_seed=args.seed,
                 outdir=outdir,
                 resume=args.resume,
             )

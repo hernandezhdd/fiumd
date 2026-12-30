@@ -22,16 +22,17 @@ from fiumd.integrator import LangevinThermostat, VelocityVerletIntegrator
 from fiumd.parameters import Parameters
 from fiumd.systems import System
 
-PAPER_ROOT = Path(__file__).resolve().parents[2]
+PAPER_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATOS_DIR = PAPER_ROOT / "datos" / "amaro"
-DEFAULT_RESULTS_DIR = PAPER_ROOT / "results" / "amaro"
+DEFAULT_RESULTS_DIR = PAPER_ROOT / "results" / "v0.2" / "amaro"
 
-SPECIES_ORDER = ["cln", "trp", "villin", "a3d"]
-SPECIES_UPSTREAM_STEM = {
-    "cln": "cln_noh",
-    "trp": "trpcage_nopro_noh",
-    "villin": "villin_noh",
-    "a3d": "a3d_noh",
+SPECIES_ORDER = ["cln", "trp", "bbl", "lambda"]
+STRUCTURES_DIR = PAPER_ROOT / "datos" / "experimental_structures"
+SPECIES_STRUCTURE = {
+    "cln": "chignolin_cln025.pdb",
+    "trp": "trpcage_2jof.pdb",
+    "bbl": "bbl_2wxc.pdb",
+    "lambda": "lambda_1lmb.pdb",
 }
 
 NOH_CG_MAP = {
@@ -45,7 +46,7 @@ BOLTZMANN = 0.001987191  # kcal/mol/K
 
 
 def parse_composition(spec: str) -> list[str]:
-    """Parse 'cln:8,trp:8,villin:4,a3d:4' into a flat list of species keys."""
+    """Parse 'cln:8,trp:8,bbl:4,lambda:4' into a flat list of species keys."""
     composition: list[str] = []
     for item in spec.split(","):
         item = item.strip()
@@ -53,7 +54,7 @@ def parse_composition(spec: str) -> list[str]:
             continue
         key, count_str = item.split(":")
         key = key.strip()
-        if key not in SPECIES_UPSTREAM_STEM:
+        if key not in SPECIES_ORDER:
             raise ValueError(f"Unknown AMARO species {key!r}; expected one of {SPECIES_ORDER}")
         count = int(count_str)
         if count < 0:
@@ -65,7 +66,7 @@ def parse_composition(spec: str) -> list[str]:
 
 
 def parse_per_species(spec: str, composition: list[str], default: float) -> np.ndarray:
-    """Parse optional 'cln:1.0,villin:0.5' overrides into a per-system float64 array."""
+    """Parse optional 'cln:1.0,bbl:0.5' overrides into a per-system float64 array."""
     overrides: dict[str, float] = {}
     if spec:
         for item in spec.split(","):
@@ -74,7 +75,7 @@ def parse_per_species(spec: str, composition: list[str], default: float) -> np.n
                 continue
             key, val = item.split(":")
             key = key.strip()
-            if key not in SPECIES_UPSTREAM_STEM:
+            if key not in SPECIES_ORDER:
                 raise ValueError(f"Unknown AMARO species {key!r}; expected one of {SPECIES_ORDER}")
             overrides[key] = float(val)
     return np.array([overrides.get(k, default) for k in composition], dtype=np.float64)

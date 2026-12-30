@@ -47,7 +47,7 @@ runs use one checkpoint, `--nnp multiprotein`, which is the default.
 |---|---|---|---|
 | 3 | Energy and force agreement in a mixed batch (float64) | `test_independencie.py` → `results/v0.2/a2_forces/` | `fig_a2_paper.py` → `energy_all_nnp.png`, `forces_all_nnp.png` |
 | 4 | Deterministic trajectories, image contacts | `test_multiple_systems.py` → `results/v0.2/a2_nve/` | `fig_a2_paper.py` → `nve_images_fiumd.png`, `nve_final.png` |
-| 5, 6 | Mean and width of the kinetic temperature | `run_ladder_fiumd.sh`, `run_ladder_torchmd.sh` → `results/v0.2/sistemas_multiples/a3_*` | `fig_a3_paper.py` → `a3_mean_T.png`, `a3_sigma.png` |
+| 5, 6 | Mean and width of the kinetic temperature | `run_ladder.sh` → `results/v0.2/<engine>/a3/` | `fig_a3_paper.py` → `a3_mean_T.png`, `a3_sigma.png` |
 | 7 | Wall time and speedup of a mixed job | `bench_heterogeneous_ensemble.py` → `results/v0.2/b1/` | `fig_b1_paper.py` → `b1_step_time.png`, `b1_speedup.png` |
 
 Figs. 1 and 2 are schematics and use no data.
@@ -78,25 +78,25 @@ python benchmark/fig_a2_paper.py --fuerzas results/v0.2/a2_forces \
 
 ### Figs. 5 and 6: temperature ladder
 
-FiuMD: four heterogeneous batches in a Latin square, each with the four
-temperatures at once, one per protein (300 000 steps each):
+Each engine runs on its own and writes in its own folder, `results/v0.2/<engine>/a3/`:
 
 ```bash
-bash benchmark/run_ladder_fiumd.sh
+bash benchmark/run_ladder.sh fiumd       # CG model, mixed batches in FiuMD
+bash benchmark/run_ladder.sh torchmd     # CG model, one batch per protein in TorchMD
+bash benchmark/run_ladder.sh amaro       # AMARO, mixed batches in FiuMD
+bash benchmark/run_ladder.sh amaro_ref   # AMARO, one batch per protein in FiuMD
 ```
 
-TorchMD reference: one run per temperature, each started from a short FiuMD
-run that writes the initial state:
+All of them follow the same Latin square: four runs with the four temperatures
+at once, one per protein, and 8 replicas per protein. FiuMD and TorchMD start
+from the same initial state. The CG runs last 1 ns (cln, trp) and 500 ps (bbl,
+lambda); the AMARO runs, 200 ps. The script skips the finished runs and resumes
+the interrupted ones; `CHECK=1` runs a 4-step smoke test.
+
+The AMARO inputs are written by `python benchmark/prepare_amaro_data.py`.
 
 ```bash
-bash benchmark/run_ladder_torchmd.sh
-```
-
-Both scripts skip the finished runs and resume the interrupted ones.
-
-```bash
-python benchmark/fig_a3_paper.py --discard_ps 50 --plateau_ps 10 25 50 \
-    --outdir results/v0.2/sistemas_multiples/figures
+python benchmark/fig_a3_paper.py    # results/v0.2/figures/a3/; skips the missing engines
 ```
 
 The timings of the A3 runs are not a benchmark. The paper takes timings only from

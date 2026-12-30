@@ -9,8 +9,8 @@ Outputs under paper/datos/amaro/ (gitignored):
   <key>/<key>_minimized.pdb       minimized structure for visualization/inspection
   manifest.json                   atom counts, energies, max|F|, min_dist, MD5s
 
-Can download directly from Hugging Face (compsciencelab/AMARO) and GitHub
-(compsciencelab/amaro@amaro_v1.0), or reuse local files via --ckpt_src / --noh_src.
+The proteins are the four of the CG runs, built from datos/experimental_structures.
+The checkpoint comes from Hugging Face (compsciencelab/AMARO) or from --ckpt_src.
 """
 from __future__ import annotations
 
@@ -24,6 +24,8 @@ from pathlib import Path
 import numpy as np
 import torch
 from moleculekit.molecule import Molecule
+from moleculekit.periodictable import periodictable
+from moleculekit.tools.preparation import systemPrepare
 from scipy.optimize import minimize as scipy_minimize
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -31,7 +33,8 @@ from amaro_common import (
     DEFAULT_DATOS_DIR,
     NOH_CG_MAP,
     SPECIES_ORDER,
-    SPECIES_UPSTREAM_STEM,
+    SPECIES_STRUCTURE,
+    STRUCTURES_DIR,
     build_amaro_fiumd,
     derive_noh_atomtypes,
     load_amaro_model,
@@ -39,10 +42,6 @@ from amaro_common import (
 )
 
 CKPT_URL = "https://huggingface.co/compsciencelab/AMARO/resolve/main/amaro_v1.0.ckpt"
-GH_NOH_BASE = (
-    "https://raw.githubusercontent.com/compsciencelab/amaro/"
-    "amaro_v1.0/data/ff_proteins/noh"
-)
 HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"}
 
 
@@ -81,22 +80,37 @@ def ensure_checkpoint(outdir: Path, ckpt_src: Path | None) -> Path:
     return dest
 
 
-def fetch_raw_noh(stem: str, raw_dir: Path, noh_src: Path | None) -> tuple[Path, Path]:
-    pdb_dest = raw_dir / f"{stem}.pdb"
-    psf_dest = raw_dir / f"{stem}.psf"
-    for ext, dest in (("pdb", pdb_dest), ("psf", psf_dest)):
-        if dest.exists():
+def build_noh(key: str) -> Molecule:
+    """Heavy-atom molecule of one protein, from its experimental structure.
+
+    Hydrogens are added at pH 7 only to assign the NOH types (CH0..SH1) and to
+    add their mass to the heavy atom they are bonded to; then they are removed.
+    """
+    mol = Molecule(str(STRUCTURES_DIR / SPECIES_STRUCTURE[key]))
+    mol.filter("protein and not element H", _logger=False)
+    mol, _ = systemPrepare(mol, pH=7.0, verbose=False)
+    mol.bonds = mol._guessBonds()
+    mol.bondtype = np.array(["1"] * len(mol.bonds), dtype=object)
+
+    is_h = mol.element == "H"
+    masses = np.array([periodictable[el].mass for el in mol.element], dtype=np.float64)
+    total = masses.sum()
+    n_parents = np.zeros(mol.numAtoms, dtype=int)
+    for i, j in mol.bonds:
+        if is_h[i] == is_h[j]:
             continue
-        if noh_src is not None:
-            src = Path(noh_src) / f"{stem}.{ext}"
-            if not src.exists():
-                raise FileNotFoundError(f"Expected {src} in --noh_src")
-            shutil.copy2(src, dest)
-        else:
-            url = f"{GH_NOH_BASE}/{stem}.{ext}"
-            print(f"  [download] {url}")
-            download_file(url, dest)
-    return pdb_dest, psf_dest
+        h, heavy = (i, j) if is_h[i] else (j, i)
+        masses[heavy] += masses[h]
+        n_parents[h] += 1
+    if not np.all(n_parents[is_h] == 1):
+        raise ValueError(f"{key}: a hydrogen is not bonded to exactly one heavy atom")
+
+    mol.atomtype = derive_noh_atomtypes(mol)
+    mol.masses = masses.astype(np.float32)
+    mol.filter("not element H", _logger=False)
+    if not np.isclose(mol.masses.sum(), total, rtol=1e-5):
+        raise ValueError(f"{key}: the hydrogen mass was not conserved")
+    return mol
 
 
 def min_interatomic_distance(coords: np.ndarray) -> float:
@@ -227,17 +241,8 @@ def minimize_protein(
     return coords_min, e_init, f_init, e_final, f_final, int(res.nit), n_fixed
 
 
-def prepare_species(key: str, raw_dir: Path, outdir: Path, noh_src: Path | None, model, device, max_iter: int) -> dict:
-    stem = SPECIES_UPSTREAM_STEM[key]
-    raw_pdb, raw_psf = fetch_raw_noh(stem, raw_dir, noh_src)
-
-    mol = Molecule(str(raw_pdb))
-    mol.read(str(raw_psf))
-    stripped_h = 0
-    if np.any(mol.element == "H"):
-        stripped_h = int(np.sum(mol.element == "H"))
-        mol.atomtype = derive_noh_atomtypes(mol)
-        mol.filter("not element H")
+def prepare_species(key: str, outdir: Path, model, device, max_iter: int) -> dict:
+    mol = build_noh(key)
 
     bad_types = sorted({t for t in mol.atomtype if t not in NOH_CG_MAP})
     if bad_types:
@@ -246,7 +251,7 @@ def prepare_species(key: str, raw_dir: Path, outdir: Path, noh_src: Path | None,
     emb = np.array([NOH_CG_MAP[t] for t in mol.atomtype], dtype=np.int64)
     masses = np.asarray(mol.masses, dtype=np.float64)
     if not np.all(np.isfinite(masses) & (masses > 0)):
-        raise ValueError(f"{key}: invalid masses in {raw_psf}")
+        raise ValueError(f"{key}: invalid masses")
 
     sdir = outdir / key
     sdir.mkdir(parents=True, exist_ok=True)
@@ -256,12 +261,8 @@ def prepare_species(key: str, raw_dir: Path, outdir: Path, noh_src: Path | None,
     min_npy = sdir / f"{key}_minimized_coords.npy"
     min_pdb = sdir / f"{key}_minimized.pdb"
 
-    if stripped_h == 0:
-        shutil.copy2(raw_pdb, pdb_out)
-        shutil.copy2(raw_psf, psf_out)
-    else:
-        mol.write(str(pdb_out))
-        mol.write(str(psf_out))
+    mol.write(str(pdb_out))
+    mol.write(str(psf_out))
 
     np.save(emb_out, emb)
 
@@ -278,16 +279,16 @@ def prepare_species(key: str, raw_dir: Path, outdir: Path, noh_src: Path | None,
     mol_min.write(str(min_pdb))
 
     print(
-        f"  {key:7s} ({stem:17s}): N={mol.numAtoms:3d} (stripped_H={stripped_h:2d}, fixed_bonds={n_fixed})  "
+        f"  {key:7s} : N={mol.numAtoms:3d} mass={masses.sum():7.1f} (fixed_bonds={n_fixed})  "
         f"d_min {d_init:.3f}->{d_final:.3f} A  "
         f"E {e_init:9.2f}->{e_final:9.2f}  "
         f"max|F| {f_init:6.1f}->{f_final:5.2f} ({nit} iters)"
     )
 
     return {
-        "upstream_stem": stem,
+        "structure": SPECIES_STRUCTURE[key],
         "natoms": int(mol.numAtoms),
-        "stripped_hydrogens": stripped_h,
+        "total_mass": float(masses.sum()),
         "fixed_compressed_bonds": n_fixed,
         "unique_noh_types": sorted(set(mol.atomtype.tolist())),
         "mass_range": [float(masses.min()), float(masses.max())],
@@ -312,15 +313,12 @@ def main():
     p.add_argument("--outdir", default=str(DEFAULT_DATOS_DIR), help="Target datos/amaro directory")
     p.add_argument("--species", nargs="+", choices=SPECIES_ORDER, default=list(SPECIES_ORDER))
     p.add_argument("--ckpt_src", default=None, help="Optional local path to amaro_v1.0.ckpt")
-    p.add_argument("--noh_src", default=None, help="Optional local dir with *_noh.{pdb,psf}")
     p.add_argument("--minimize_iter", type=int, default=200, help="Float64 L-BFGS max iterations per protein")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = p.parse_args()
 
     outdir = Path(args.outdir)
-    raw_dir = outdir / "_raw"
     outdir.mkdir(parents=True, exist_ok=True)
-    raw_dir.mkdir(parents=True, exist_ok=True)
 
     print("=== AMARO v1 Checkpoint ===")
     ckpt_path = ensure_checkpoint(outdir, Path(args.ckpt_src) if args.ckpt_src else None)
@@ -335,9 +333,7 @@ def main():
     for key in args.species:
         manifest["species"][key] = prepare_species(
             key,
-            raw_dir=raw_dir,
             outdir=outdir,
-            noh_src=Path(args.noh_src) if args.noh_src else None,
             model=model,
             device=args.device,
             max_iter=args.minimize_iter,

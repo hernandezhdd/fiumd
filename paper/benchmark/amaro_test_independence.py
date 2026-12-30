@@ -45,7 +45,7 @@ from amaro_common import (
 
 # Per-species periodic box sides (Å) when testing periodic or mixed modes.
 # All sides >= 2 * cutoff_upper (10 Å) and comfortably larger than protein diameter.
-PERIODIC_BOXES = {"cln": 60.0, "trp": 65.0, "villin": 80.0, "a3d": 100.0}
+PERIODIC_BOXES = {"cln": 60.0, "trp": 65.0, "bbl": 80.0, "lambda": 85.0}
 
 # Relative error targets per precision (limit = max(target, NOISE_FACTOR * repeat_floor))
 TARGETS = {
@@ -267,7 +267,7 @@ def print_and_record(precision_name, box_set, rows, composition, moved):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--composition", default="cln:8,trp:8,villin:4,a3d:4")
+    p.add_argument("--composition", default="cln:8,trp:8,bbl:4,lambda:4")
     p.add_argument("--precisions", nargs="+", choices=list(PRECISIONS), default=["float64", "float32"])
     p.add_argument("--boxes", nargs="+", choices=["vacuum", "periodic", "mixed"], default=["vacuum"])
     p.add_argument("--max_num_neighbors", type=int, default=128)

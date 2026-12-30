@@ -6,7 +6,7 @@ Velocity Verlet with a Langevin thermostat and a different temperature per prote
 
 Needs the prepared AMARO v1 inputs under ``paper/datos/amaro``:
 
-    python paper/benchmark/amaro/prepare_amaro_data.py --species cln trp
+    python paper/benchmark/prepare_amaro_data.py --species cln trp
     python examples/amaro_noh.py --datos paper/datos/amaro
 """
 import argparse
@@ -41,7 +41,7 @@ def main():
     if not ckpt.exists():
         raise FileNotFoundError(
             f"Checkpoint not found at {ckpt}. Run:\n"
-            f"  python paper/benchmark/amaro/prepare_amaro_data.py --species cln trp"
+            f"  python paper/benchmark/prepare_amaro_data.py --species cln trp"
         )
 
     dtype, device = torch.float32, args.device
