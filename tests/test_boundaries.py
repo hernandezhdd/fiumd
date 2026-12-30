@@ -147,7 +147,7 @@ def test_set_box_checks():
     _expect_value_error(lambda: ens.set_box(torch.tensor([[0.0] * 3, [float("nan")] * 3], dtype=DTYPE)),
                         "finite")
     _expect_value_error(lambda: ens.set_box(torch.tensor([[0.0] * 3, [16.0] * 3], dtype=DTYPE)),
-                        "repulsion cutoff")
+                        "RepulsionCGForce cutoff")
     # Failed set_box calls must leave ensemble state untouched
     assert torch.equal(ens.box, orig_box)
     assert torch.equal(ens._box_expanded, orig_box_exp)

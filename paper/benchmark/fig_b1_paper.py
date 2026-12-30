@@ -7,7 +7,7 @@ one figure per file.
   b1_throughput   aggregate throughput, summed over the M systems
   b1_memory       peak GPU memory
 
-Reads b1.csv and config.json written by bench_b1.py.
+Reads b1.csv and config.json written by bench_heterogeneous_ensemble.py.
 '''
 import argparse
 import csv
@@ -38,7 +38,7 @@ def totals(csv_path):
     t = {c: {mode: np.full(M.size, np.nan) for mode in MODES} for c in cols}
     for r in rows:
         for c in cols:
-            t[c][r['mode']][np.searchsorted(M, int(r['M']))] = float(r[c])
+            t[c][r['mode']][np.searchsorted(M, int(r['M']))] = float(r[c] or 'nan')   # empty: out of memory
     return M, t
 
 
@@ -113,8 +113,8 @@ def plot_memory(M, t, outdir):
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--b1', default='results/b1', help='folder with b1.csv and config.json')
-    p.add_argument('--outdir', default='results/b1/figures')
+    p.add_argument('--b1', default='results/v0.2/b1', help='folder with b1.csv and config.json')
+    p.add_argument('--outdir', default='results/v0.2/b1/figures')
     args = p.parse_args()
 
     outdir = Path(args.outdir)

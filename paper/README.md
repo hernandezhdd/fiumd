@@ -1,11 +1,11 @@
-# Reproducing the arXiv v1 paper
+# Reproducing the FiuMD paper
 
 Scripts and inputs behind *FiuMD: heterogeneous batching for coarse-grained
-molecular dynamics with neural network potentials* (arXiv v1).
+molecular dynamics with neural network potentials*.
 
-All runs in the paper used the library code of this repository at revision
-`433cedf` (tag `v0.1.0`). Each run's `config.json` records that commit, the GPU
-and the torch build.
+This page describes v0.2, where the four proteins share the multiprotein network
+of Majewski et al. (2023). The arXiv v1 paper used the lambda-repressor network:
+to reproduce it, check out the tag `v0.1.0` and follow the README there.
 
 ## Layout
 
@@ -38,17 +38,17 @@ python datos/download_data.py                          # ~45 MB, a few minutes
 python benchmark/check_benchmark_data.py --fix --deep  # writes model_modified.ckpt, checks every file
 ```
 
-`datos/README.md` lists the source and MD5 checksum of every input file. Only
-the lambda-repressor checkpoint is used: all runs pass `--nnp lambda`.
+`datos/README.md` lists the source and MD5 checksum of every input file. All
+runs use one checkpoint, `--nnp multiprotein`, which is the default.
 
 ## Figures
 
 | Fig. | Content | Driver(s) → raw output | Figure script → PNG |
 |---|---|---|---|
-| 3 | Energy and force agreement in a mixed batch (float64) | `test_independencie.py` → `results/a2_nve/run5/` | `fig_a2_paper.py` → `energy_all_nnp.png`, `forces_all_nnp.png` |
-| 4 | Deterministic trajectories, image contacts | `test_multiple_systems.py` → `results/a2_nve/run3/nve/` | `fig_a2_paper.py` → `nve_images_fiumd.png`, `nve_final.png` |
-| 5, 6 | Mean and width of the kinetic temperature | `run_a3_escalera_fiumd.sh` and the TorchMD loop below → `results/sistemas_multiples/a3_*` | `fig_a3_paper.py` → `a3_mean_T.png`, `a3_sigma.png` |
-| 7 | Wall time and speedup of a mixed job | `bench_heterogeneous_ensemble.py` → `results/b1/` | `fig_b1_paper.py` → `b1_step_time.png`, `b1_speedup.png` |
+| 3 | Energy and force agreement in a mixed batch (float64) | `test_independencie.py` → `results/v0.2/a2_forces/` | `fig_a2_paper.py` → `energy_all_nnp.png`, `forces_all_nnp.png` |
+| 4 | Deterministic trajectories, image contacts | `test_multiple_systems.py` → `results/v0.2/a2_nve/` | `fig_a2_paper.py` → `nve_images_fiumd.png`, `nve_final.png` |
+| 5, 6 | Mean and width of the kinetic temperature | `run_ladder.sh` → `results/v0.2/<engine>/a3/` | `fig_a3_paper.py` → `a3_mean_T.png`, `a3_sigma.png` |
+| 7 | Wall time and speedup of a mixed job | `bench_heterogeneous_ensemble.py` → `results/v0.2/b1/` | `fig_b1_paper.py` → `b1_step_time.png`, `b1_speedup.png` |
 
 Figs. 1 and 2 are schematics and use no data.
 
@@ -56,8 +56,8 @@ Figs. 1 and 2 are schematics and use no data.
 
 ```bash
 python benchmark/test_independencie.py --composition cln:32,trp:16,bbl:8,lambda:4 \
-    --boxes data report tight --nnp lambda --precision float64 --seed 0 \
-    --outdir results/a2_nve/run5
+    --boxes data report tight --nnp multiprotein --precision float64 --seed 0 \
+    --outdir results/v0.2/a2_forces
 ```
 
 ### Fig. 4: deterministic trajectories
@@ -66,64 +66,66 @@ python benchmark/test_independencie.py --composition cln:32,trp:16,bbl:8,lambda:
 python benchmark/test_multiple_systems.py --composition cln:32,trp:16,bbl:8,lambda:4 \
     --boxes report images --images_composition cln:3,trp:16,bbl:8,lambda:4 \
     --steps 1000 --temps cln:300,trp:350,bbl:370,lambda:400 \
-    --nnp lambda --precision float64 --seed 0 --outdir results/a2_nve/run3/nve
+    --nnp multiprotein --precision float64 --seed 0 --outdir results/v0.2/a2_nve
 ```
 
 Figures 3 and 4 together
 
 ```bash
-python benchmark/fig_a2_paper.py --fuerzas results/a2_nve/run5 \
-    --nve results/a2_nve/run3/nve --outdir results/a2_nve/figures
+python benchmark/fig_a2_paper.py --fuerzas results/v0.2/a2_forces \
+    --nve results/v0.2/a2_nve --outdir results/v0.2/a2_figures
 ```
 
 ### Figs. 5 and 6: temperature ladder
 
-FiuMD: four heterogeneous batches in a Latin square, each with the four
-temperatures at once, one per protein (300 000 steps each):
+Each engine runs on its own and writes in its own folder, `results/v0.2/<engine>/a3/`:
 
 ```bash
-bash benchmark/run_a3_escalera_fiumd.sh
+bash benchmark/run_ladder.sh fiumd       # CG model, mixed batches in FiuMD
+bash benchmark/run_ladder.sh torchmd     # CG model, one batch per protein in TorchMD
+bash benchmark/run_ladder.sh amaro       # AMARO, mixed batches in FiuMD
+bash benchmark/run_ladder.sh amaro_ref   # AMARO, one batch per protein in FiuMD
 ```
 
-TorchMD reference: one run per temperature, each started from a short FiuMD
-run that writes the initial state:
+All of them follow the same Latin square: four runs with the four temperatures
+at once, one per protein, and 8 replicas per protein. FiuMD and TorchMD start
+from the same initial state. The CG runs last 1 ns (cln, trp) and 500 ps (bbl,
+lambda); the AMARO runs, 200 ps. The script skips the finished runs and resumes
+the interrupted ones; `CHECK=1` runs a 4-step smoke test.
+
+The AMARO inputs are written by `python benchmark/prepare_amaro_data.py`.
 
 ```bash
-for T in 300 340 380 420; do
-  python -u benchmark/heterogeneous_ensemble.py --engine fiumd \
-      --composition cln:8,trp:8,bbl:4,lambda:4 --nnp lambda --precision float32 \
-      --temp $T --dt 1.0 --dts bbl:0.5,lambda:0.5 --gamma 1.0 \
-      --steps 1000 --stride 1000 --save_every 500 --seed $T --run_id a3_estado_T$T
-  python -u benchmark/heterogeneous_ensemble.py --engine torchmd \
-      --initial_state results/sistemas_multiples/a3_estado_T$T/initial_state.npz \
-      --composition cln:8,trp:8,bbl:4,lambda:4 --nnp lambda --precision float32 \
-      --temp $T --dt 1.0 --dts bbl:0.5,lambda:0.5 --gamma 1.0 \
-      --steps 300000 --stride 1000 --save_every 100 --seed $T \
-      --run_id a3_escalera_torchmd_T$T
-done
+python benchmark/fig_a3_paper.py    # results/v0.2/figures/a3/; skips the missing engines
 ```
 
-```bash
-python benchmark/fig_a3_paper.py --discard_ps 50 --plateau_ps 10 25 50 \
-    --outdir results/sistemas_multiples/figures
-```
-
-The timings of the A3 runs are not a benchmark: the TorchMD runs shared the GPU.
-The paper takes timings only from B1.
+The timings of the A3 runs are not a benchmark. The paper takes timings only from
+B1.
 
 ### Fig. 7: timing
 
 ```bash
-python benchmark/bench_heterogeneous_ensemble.py --nnp lambda --precision float32 --seed 0
-python benchmark/fig_b1_paper.py --b1 results/b1 --outdir results/b1/figures
+python benchmark/bench_heterogeneous_ensemble.py --nnp multiprotein --precision float32 --seed 0 \
+    --outdir results/v0.2/b1
+python benchmark/fig_b1_paper.py --b1 results/v0.2/b1 --outdir results/v0.2/b1/figures
 ```
 
 Defaults: M = 4…512 systems (M/4 per protein), 20 warm-up steps, five
 synchronized 100-step blocks per mode. `--check` runs a 10-step smoke test.
 
+### Energy drift and time per step
+
+```bash
+python benchmark/nve_drift.py             # results/v0.2/nve_drift/
+python benchmark/profiling_gpu_step.py    # results/v0.2/profiling/
+```
+
+`nve_drift.py` measures the NVE energy drift in float32 and float64 for several
+time steps. `profiling_gpu_step.py` splits the GPU time of one step by region.
+
 ## Raw outputs
 
-The raw outputs behind Figs. 3–7 are archived on Zenodo, one folder per figure
+The raw outputs behind Figs. 3–7 of arXiv v1 are archived on Zenodo, one folder per figure
 (**DOI: TODO**). Unpack the archive here, in `paper/`, and rebuild the figures
 without rerunning the simulations:
 

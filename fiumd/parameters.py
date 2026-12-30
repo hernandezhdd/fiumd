@@ -5,6 +5,23 @@ import numpy as np
 import fiumd.utils
 
 class Parameters(nn.Module):
+    """Per-system molecular mechanics parameter container.
+
+    All floating-point parameter tensors (masses, charges, bonded and nonbonded
+    parameters) are constructed in ``torch.float64`` before casting to
+    ``precision`` via :meth:`precision_`, so ``precision=torch.float64``
+    preserves full 64-bit precision without intermediate ``float32``
+    truncation.
+
+    Note
+    ----
+    Upstream TorchMD 1.1.2 constructs several parameter tensors in ``float32``
+    prior to upcasting. When comparing FiuMD in ``float64`` against unmodified
+    TorchMD 1.1.2, differences of ``~1e-8`` to ``1e-7`` can arise solely from
+    TorchMD's single-precision parameter truncation unless both engines share
+    identical ``float64`` parameters (or are compared in ``float32``).
+    """
+
     def __init__(
         self,
         ff,
@@ -37,6 +54,7 @@ class Parameters(nn.Module):
         self.charges = self.charges.to(device)
         self.masses = self.masses.to(device)
         if self.nonbonded_params is not None:
+            self.nonbonded_params["idx"] = self.nonbonded_params["idx"].to(device)
             self.nonbonded_params["map"] = self.nonbonded_params["map"].to(device)
             self.nonbonded_params["params"] = self.nonbonded_params["params"].to(device)
         if self.bond_params is not None:
@@ -66,27 +84,29 @@ class Parameters(nn.Module):
         self.device = device
 
     def precision_(self, precision):
-        self.charges = self.charges.type(precision)
-        self.masses = self.masses.type(precision)
+        self.charges = self.charges.to(dtype=precision)
+        self.masses = self.masses.to(dtype=precision)
         if self.nonbonded_params is not None:
-            self.nonbonded_params["params"] = self.nonbonded_params["params"].type(
-                precision
+            self.nonbonded_params["params"] = self.nonbonded_params["params"].to(
+                dtype=precision
             )
         if self.bond_params is not None:
-            self.bond_params["params"] = self.bond_params["params"].type(precision)
+            self.bond_params["params"] = self.bond_params["params"].to(dtype=precision)
         if self.angle_params is not None:
-            self.angle_params["params"] = self.angle_params["params"].type(precision)
+            self.angle_params["params"] = self.angle_params["params"].to(
+                dtype=precision
+            )
         if self.dihedral_params is not None:
-            self.dihedral_params["params"] = self.dihedral_params["params"].type(
-                precision
+            self.dihedral_params["params"] = self.dihedral_params["params"].to(
+                dtype=precision
             )
         if self.nonbonded_14_params is not None:
             self.nonbonded_14_params["params"] = self.nonbonded_14_params[
                 "params"
-            ].type(precision)
+            ].to(dtype=precision)
         if self.improper_params is not None:
-            self.improper_params["params"] = self.improper_params["params"].type(
-                precision
+            self.improper_params["params"] = self.improper_params["params"].to(
+                dtype=precision
             )
 
     def get_exclusions(self, types=("bonds", "angles", "1-4"), fullarray=False):
@@ -113,19 +133,31 @@ class Parameters(nn.Module):
         uqatomtypes, indexes = np.unique(mol.atomtype, return_inverse=True)
         self.atomtypes = mol.atomtype
 
-        self.mapped_atom_types = torch.tensor(indexes)
-        self.charges = torch.tensor(mol.charge.astype(np.float64))
+        self.mapped_atom_types = torch.tensor(indexes, dtype=torch.long)
+        if mol.charge is None or len(mol.charge) == 0:
+            self.charges = torch.zeros(self.natoms, dtype=torch.float64)
+        else:
+            self.charges = torch.tensor(
+                np.asarray(mol.charge, dtype=np.float64), dtype=torch.float64
+            )
         has_masses = mol.masses is not None and len(mol.masses) > 0
         has_ff_prm = ff is not None and getattr(ff, "prm", None) is not None and np.all(mol.atomtype != "")
         if has_masses and np.all(np.asarray(mol.masses) == 0) and has_ff_prm:
             self.masses = self._make_masses(ff, mol.atomtype)
         elif has_masses:
-            self.masses = torch.tensor(mol.masses).to(torch.float32)[:, None]
+            self.masses = torch.tensor(
+                np.asarray(mol.masses, dtype=np.float64), dtype=torch.float64
+            )[:, None]
         elif has_ff_prm:
             self.masses = self._make_masses(ff, mol.atomtype)
         else:
             raise RuntimeError(
-                "No masses or atomtypes defined in the Molecule. If you are using MM force-field parameters please read the *.prmtop file with the Molecule class so that atomtypes are set correctly. If you are not using MM force-fields set the atom masses as follows: from moleculekit.periodictable import periodictable; mol.masses = [periodictable[el].mass for el in mol.element]"
+                "No masses or atomtypes defined in the Molecule. If you are using MM "
+                "force-field parameters please read the *.prmtop file with the Molecule "
+                "class so that atomtypes are set correctly. If you are not using MM "
+                "force-fields set the atom masses as follows: "
+                "from moleculekit.periodictable import periodictable; "
+                "mol.masses = [periodictable[el].mass for el in mol.element]"
             )
         if not bool(torch.all(torch.isfinite(self.masses) & (self.masses > 0))):
             bad = int((~torch.isfinite(self.masses) | (self.masses <= 0)).sum())
@@ -150,9 +182,6 @@ class Parameters(nn.Module):
         if "1-4" in terms and len(mol.dihedrals):
             self.nonbonded_14_params = self._make_14(mol, ff)
 
-    # def _make_charges(self, ff, atomtypes):
-    #     return torch.tensor([ff.get_charge(at) for at in atomtypes])
-
     def _make_nonbonded(self, mol, ff, uqatomtypes):
         nonbonded = {"idx": [], "map": [], "params": {}}
         k = 0
@@ -164,46 +193,43 @@ class Parameters(nn.Module):
             at = mol.atomtype[i]
             nonbonded["map"].append([i, nonbonded["params"][at][0]])
 
-        nonbonded["idx"] = torch.tensor(nonbonded["idx"])
-        nonbonded["map"] = torch.tensor(nonbonded["map"])
-        nonbonded["params"] = torch.tensor([x[1] for x in nonbonded["params"].values()])
+        nonbonded["idx"] = torch.tensor(nonbonded["idx"], dtype=torch.long)
+        nonbonded["map"] = torch.tensor(nonbonded["map"], dtype=torch.long)
+        nonbonded["params"] = torch.tensor(
+            [x[1] for x in nonbonded["params"].values()], dtype=torch.float64
+        )
         return nonbonded
 
     def _make_masses(self, ff, atomtypes):
-        masses = torch.tensor([ff.get_mass(at) for at in atomtypes])
+        masses = torch.tensor(
+            [ff.get_mass(at) for at in atomtypes], dtype=torch.float64
+        )
         masses.unsqueeze_(1)  # natoms,1
         return masses
 
     def _make_bonds(self, mol, ff):
-
-        '''
-        #NOTE: Funcion modificada: 
-        
-        '''
         uqbonds = np.unique([sorted(bb) for bb in mol.bonds], axis=0)
-        bonds = {"idx": [], "map": [], "params": {}}
-        bonds["idx"] = torch.tensor(uqbonds.astype(np.int64))
 
         param_types = {}
         all_param_values = []
         map_indices = []
 
-        k = 0
         for i, bb in enumerate(uqbonds):
             at_t = tuple(mol.atomtype[bb])
 
             if at_t not in param_types:
                 param_types[at_t] = ff.get_bond(*at_t)
-            
+
             all_param_values.append(param_types[at_t])
             map_indices.append([i, i])
         bonds = {
-        "idx": torch.tensor(uqbonds.astype(np.int64)),
-        "map": torch.tensor(map_indices, dtype=torch.int64),
-        "params": torch.tensor(np.array(all_param_values), dtype=torch.float32)
+            "idx": torch.tensor(uqbonds.astype(np.int64)),
+            "map": torch.tensor(map_indices, dtype=torch.int64),
+            "params": torch.tensor(
+                np.asarray(all_param_values, dtype=np.float64), dtype=torch.float64
+            ),
         }
 
-        
         return bonds
 
     def _make_angles(self, mol, ff):
@@ -215,16 +241,16 @@ class Parameters(nn.Module):
 
         k = 0
         for i, aa in enumerate(uqangles):
-            # at = mol.atomtype[aa]
-            # terminals = sorted([at[0], at[2]])
             at_t = tuple(mol.atomtype[aa])
             if at_t not in angles["params"]:
                 angles["params"][at_t] = [k, ff.get_angle(*at_t)]
                 k += 1
             angles["map"].append([i, angles["params"][at_t][0]])
 
-        angles["map"] = torch.tensor(angles["map"])
-        angles["params"] = torch.tensor([x[1] for x in angles["params"].values()])
+        angles["map"] = torch.tensor(angles["map"], dtype=torch.long)
+        angles["params"] = torch.tensor(
+            [x[1] for x in angles["params"].values()], dtype=torch.float64
+        )
         return angles
 
     def _make_dihedrals(self, mol, ff):
@@ -247,8 +273,8 @@ class Parameters(nn.Module):
             for p in param_idx[tuple(at)]:
                 dihedrals["map"].append([i, p])
 
-        dihedrals["map"] = torch.tensor(dihedrals["map"])
-        dihedrals["params"] = torch.tensor(dihedrals["params"])
+        dihedrals["map"] = torch.tensor(dihedrals["map"], dtype=torch.long)
+        dihedrals["params"] = torch.tensor(dihedrals["params"], dtype=torch.float64)
         return dihedrals
 
     def _make_impropers(self, mol, ff):
@@ -279,8 +305,8 @@ class Parameters(nn.Module):
 
             impropers["map"].append([i, param_idx[tuple(at)]])
 
-        impropers["map"] = torch.tensor(impropers["map"])
-        impropers["params"] = torch.tensor(impropers["params"])
+        impropers["map"] = torch.tensor(impropers["map"], dtype=torch.long)
+        impropers["params"] = torch.tensor(impropers["params"], dtype=torch.float64)
         return impropers
 
     def _make_14(self, mol, ff):
@@ -321,34 +347,43 @@ class Parameters(nn.Module):
 
                 nonbonded_14["map"].append([i, param_idx[tuple(uqdih)]])
 
-            nonbonded_14["map"] = torch.tensor(nonbonded_14["map"])
-            nonbonded_14["params"] = torch.tensor(nonbonded_14["params"])
+            nonbonded_14["map"] = torch.tensor(nonbonded_14["map"], dtype=torch.long)
+            nonbonded_14["params"] = torch.tensor(
+                nonbonded_14["params"], dtype=torch.float64
+            )
+        else:
+            nonbonded_14["idx"] = torch.empty((0, 2), dtype=torch.long)
+            nonbonded_14["map"] = torch.empty((0, 2), dtype=torch.long)
+            nonbonded_14["params"] = torch.empty((0, 4), dtype=torch.float64)
 
         return nonbonded_14
 
     def get_parameters(self, include=None, exclude=None):
-        terms = ["charges", "lj", "bonds", "angles", "dihedrals", "impropers", "1-4"]
-        if include is not None:
-            terms = include
+        term_sources = {
+            "charges": self.charges,
+            "lj": None if self.nonbonded_params is None else self.nonbonded_params["params"],
+            "bonds": None if self.bond_params is None else self.bond_params["params"],
+            "angles": None if self.angle_params is None else self.angle_params["params"],
+            "dihedrals": None if self.dihedral_params is None else self.dihedral_params["params"],
+            "impropers": None if self.improper_params is None else self.improper_params["params"],
+            "1-4": None if self.nonbonded_14_params is None else self.nonbonded_14_params["params"],
+        }
+        terms = list(term_sources.keys()) if include is None else list(include)
         if exclude is not None:
             terms = [term for term in terms if term not in exclude]
 
         params = {}
-        if "charges" in terms:
-            params["charges"] = self.charges
-        if "lj" in terms:
-            params["lj"] = self.nonbonded_params["params"]
-        if "bonds" in terms:
-            params["bonds"] = self.bond_params["params"]
-
-        if "angles" in terms:
-            params["angles"] = self.angle_params["params"]
-        if "dihedrals" in terms:
-            params["dihedrals"] = self.dihedral_params["params"]
-        if "impropers" in terms:
-            params["impropers"] = self.improper_params["params"]
-        if "1-4" in terms:
-            params["1-4"] = self.nonbonded_14_params["params"]
+        for term in terms:
+            if term not in term_sources:
+                raise ValueError(
+                    f"Unknown parameter term {term!r}. Valid terms: {list(term_sources.keys())}."
+                )
+            value = term_sources[term]
+            if value is None:
+                if include is not None:
+                    raise ValueError(f"Parameters has no {term!r} parameters.")
+                continue
+            params[term] = value
         return params
 
     def to_parmed(self, mol):
@@ -363,6 +398,9 @@ class Parameters(nn.Module):
             ImproperType,
             AtomType,
         )
+
+        if self.nonbonded_params is None:
+            raise ValueError("to_parmed requires nonbonded_params (LJ/RepulsionCG).")
 
         prm = ParameterSet()
         uqatomtypes = np.unique(self.atomtypes)
@@ -379,14 +417,6 @@ class Parameters(nn.Module):
             )
             atype.sigma = sigma[i]
             atype.epsilon = epsilon[i]
-            # if idx in self.idx14:
-            #     idx14 = np.where(self.idx14.cpu() == idx)[0][0]
-            #     A = float(self.nonbonded_14_params[idx14, 0].cpu())
-            #     B = float(self.nonbonded_14_params[idx14, 1].cpu())
-            #     sigma_14, epsilon_14 = get_sigma_epsilon(A, B)
-            #     atype.sigma_14 = np.round(sigma_14, 4)
-            #     atype.epsilon_14 = np.round(epsilon_14, 4)
-            # else:
             # OpenMM <NonbondedForce> cannot handle distinct 1-4 sigma and epsilon parameters
             atype.sigma_14 = sigma[i]
             atype.epsilon_14 = epsilon[i]
@@ -408,7 +438,7 @@ class Parameters(nn.Module):
                 key = tuple(self.atomtypes[angle_idx.cpu()])
                 atype = AngleType(
                     k=angle_params[p, 0],
-                    theteq=np.rad2deg(angle_params[p, 1].cpu()),
+                    theteq=np.rad2deg(float(angle_params[p, 1])),
                 )
                 prm.angle_types[key] = atype
                 prm.angle_types[tuple(list(key)[::-1])] = atype
@@ -428,19 +458,23 @@ class Parameters(nn.Module):
 
                 scnb = 2
                 scee = 1.2
-                idx14 = self.nonbonded_14_params["idx"].cpu().numpy()
-                dih14 = sorted([int(dih_quad[0]), int(dih_quad[3])])
-                idx = np.where(np.all(idx14 == np.array(dih14), axis=1))[0]
-                if len(idx):
-                    param14_idx = self.nonbonded_14_params["map"][idx[0], 1]
-                    nb_14_params = self.nonbonded_14_params["params"].detach().cpu()
-                    scnb = np.round(float(nb_14_params[param14_idx, 2]), 2)
-                    scee = np.round(float(nb_14_params[param14_idx, 3]), 2)
+                if (
+                    self.nonbonded_14_params is not None
+                    and self.nonbonded_14_params["idx"].numel() > 0
+                ):
+                    idx14 = self.nonbonded_14_params["idx"].cpu().numpy()
+                    dih14 = sorted([int(dih_quad[0]), int(dih_quad[3])])
+                    idx = np.where(np.all(idx14 == np.array(dih14), axis=1))[0]
+                    if len(idx):
+                        param14_idx = self.nonbonded_14_params["map"][idx[0], 1]
+                        nb_14_params = self.nonbonded_14_params["params"].detach().cpu()
+                        scnb = np.round(float(nb_14_params[param14_idx, 2]), 2)
+                        scee = np.round(float(nb_14_params[param14_idx, 3]), 2)
 
                 dtype = DihedralType(
                     phi_k=dih_param[i, 0],
                     per=dih_param[i, 2],
-                    phase=np.rad2deg(dih_param[i, 1]),
+                    phase=np.rad2deg(float(dih_param[i, 1])),
                     scee=scee,
                     scnb=scnb,
                 )
@@ -455,14 +489,14 @@ class Parameters(nn.Module):
                 per = impr_param[p, 2]
                 if per == 0:
                     dtype = ImproperType(
-                        psi_k=impr_param[p, 0], psi_eq=np.rad2deg(impr_param[p, 1])
+                        psi_k=impr_param[p, 0], psi_eq=np.rad2deg(float(impr_param[p, 1]))
                     )
                     prm.improper_types[key] = dtype
                 else:
                     dtype = DihedralType(
                         phi_k=impr_param[p, 0],
                         per=impr_param[p, 2],
-                        phase=np.rad2deg(impr_param[p, 1]),
+                        phase=np.rad2deg(float(impr_param[p, 1])),
                     )
                     prm.improper_periodic_types[key] = dtype
 
@@ -471,12 +505,6 @@ class Parameters(nn.Module):
     def get_AB(self):
         return calculate_AB(
             self.nonbonded_params["params"][:, 0], self.nonbonded_params["params"][:, 1]
-        )
-
-    def get_AB_14(self):
-        return calculate_AB(
-            self.nonbonded_14_params["params"][:, 0],
-            self.nonbonded_14_params["params"][:, 1],
         )
 
     def attrs_info(self):
@@ -493,14 +521,7 @@ def calculate_AB(sigma, epsilon):
     sigma_table = sigma_table**6
     B = eps_table * 4 * sigma_table
     A = eps_table * 4 * sigma_table * sigma_table
-    # del eps_table, sigma_table
     return A, B
-
-
-def get_sigma_epsilon(Adiag, Bdiag):
-    sigma = 1 / (Bdiag / Adiag) ** (1 / 6)
-    epsilon = Bdiag / (4 * sigma**6)
-    return sigma, epsilon
 
 
 def detect_improper_center(indexes, graph):

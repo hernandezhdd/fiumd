@@ -44,6 +44,7 @@ class _ForceFieldBase(ABC):
 
 
 class ForceField:
+    @staticmethod
     def create(mol, prm):
         from fiumd.forcefields.ff_yaml import YamlForcefield
         from fiumd.forcefields.ff_parmed import ParmedForcefield

@@ -1,4 +1,5 @@
 from __future__ import annotations
+import math
 import torch
 import torch.nn as nn
 import fiumd.systems
@@ -6,8 +7,10 @@ import fiumd.utils
 
 class Force(nn.Module):
     """
-    Abstract base class for a force term (bond, angle, torsion, etc).
-    Each subclass must implement the compute() method.
+    Abstract base class for a force term (bond, angle, torsion, nonbonded pair,
+    NNP, etc.). Each subclass must implement ``forward()``; topology and pair
+    forces registered via ``System(force_terms=...)`` must also implement
+    ``build_params(cls, system)``.
     """
     registry = {}
     # True for forces that read the ensemble's all-pairs geometry (pairs_distances,
@@ -21,10 +24,70 @@ class Force(nn.Module):
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         Force.registry[cls.__name__] = cls
-        
+
     @classmethod
-    def build_params(cls, pairs, system, **kwargs):
-        raise NotImplementedError("Subclasses must implement build_params()")
+    def build_params(cls, system: fiumd.systems.System) -> dict:
+        raise NotImplementedError("Subclasses must implement build_params(system)")
+
+    @classmethod
+    def prepare_kwarg_params(cls, ensemble, force_name: str, *, exclude_keys=()) -> dict:
+        """
+        Assemble batched ``kwarg_params`` for this force from per-system
+        ``system.params_by_force[force_name]`` dictionaries.
+
+        Default behavior:
+        - Keys in ``exclude_keys`` are skipped (subclasses can handle
+          non-concatenable structures such as per-system type-pair matrices).
+        - ``"cutoff"`` (or per-system ``system.cutoff`` when ``cls.uses_pair_list``
+          is True) is expanded to shape ``(n_terms,)`` via ``term_to_system``, or
+          ``None`` if no active system sets a cutoff.
+        - For topology-indexed forces (``not cls.uses_pair_list``), ``"params"``
+          is gathered via ``map[:, 1]`` when ``"map"`` is also present, supporting
+          deduplicated parameter tables (bonds, angles, dihedrals, impropers).
+        - Remaining keys are concatenated along ``dim=0`` across active systems
+          and moved to ``ensemble.device`` (and ``ensemble.dtype`` if floating).
+        """
+        excluded = set(exclude_keys)
+        param_keys = list(ensemble._param_names_by_force[force_name])
+        force_systems = [s for s in ensemble.systems if force_name in s.params_by_force]
+        term_to_system = ensemble.term_to_system_by_force[force_name]
+
+        kwarg_params = {}
+        for key in param_keys:
+            if key in excluded or key == "cutoff":
+                continue
+            if key == "params" and not cls.uses_pair_list and "map" in param_keys:
+                key_list = [
+                    s.params_by_force[force_name]["params"][
+                        s.params_by_force[force_name]["map"][:, 1]
+                    ]
+                    for s in force_systems
+                ]
+            else:
+                key_list = [s.params_by_force[force_name][key] for s in force_systems]
+            cat_tensor = torch.cat(key_list, dim=0)
+            if cat_tensor.is_floating_point():
+                kwarg_params[key] = cat_tensor.to(device=ensemble.device, dtype=ensemble.dtype)
+            else:
+                kwarg_params[key] = cat_tensor.to(device=ensemble.device)
+
+        if ("cutoff" in param_keys or cls.uses_pair_list) and "cutoff" not in excluded:
+            sys_cutoffs = [
+                s.params_by_force[force_name].get("cutoff", getattr(s, "cutoff", None))
+                if force_name in s.params_by_force else None
+                for s in ensemble.systems
+            ]
+            if any(c is not None for c in sys_cutoffs):
+                cutoff_per_sys = torch.tensor(
+                    [float(c) if c is not None else float("inf") for c in sys_cutoffs],
+                    device=ensemble.device,
+                    dtype=ensemble.dtype,
+                )
+                kwarg_params["cutoff"] = cutoff_per_sys[term_to_system]
+            else:
+                kwarg_params["cutoff"] = None
+
+        return kwarg_params
 
     def forward(self, ensemble, inplace=True):
         """
@@ -34,15 +97,17 @@ class Force(nn.Module):
         ----------
         ensemble : Ensemble
             An ensemble object containing current positions and precomputed quantities.
+        inplace : bool, optional
+            If True, accumulate into ``ensemble.energy`` and ``ensemble.forces``
+            and return ``None``. If False, return ``(energy, forces)``.
 
         Returns
         -------
-        energy : torch.Tensor
-            Scalar or (n_terms,) energy tensor.
-        forces : torch.Tensor
-            Tensor of shape (n_atoms, 3) with forces to apply.
+        None or tuple[torch.Tensor, torch.Tensor]
+            ``None`` if ``inplace=True``; otherwise ``(energy, forces)`` with
+            shapes ``(nsystems,)`` and ``(total_atoms, 3)``.
         """
-        raise NotImplementedError("Subclasses must implement compute()")
+        raise NotImplementedError("Subclasses must implement forward()")
 
 def _require_params(system, force_name, params, param_term, topology_attr=None):
     """
@@ -103,13 +168,14 @@ class BondForce(Force):
 
         self.global_atom_idx = nn.parameter.Buffer(global_atom_idx, persistent=True)
         self.term_to_system = nn.parameter.Buffer(term_to_system, persistent=True)
-        self.term_to_param_idx = nn.parameter.Buffer(term_to_param_idx, persistent=True) if term_to_param_idx is not None else None
+        self.term_to_param_idx = (
+            nn.parameter.Buffer(term_to_param_idx, persistent=True)
+            if term_to_param_idx is not None else None
+        )
 
         self.r0 = nn.parameter.Buffer(kwarg_params['params'][:, 1], persistent=True)
         self.k = nn.parameter.Buffer(kwarg_params['params'][:, 0], persistent=True)
-        # self.inplace = inplace
-        # self.explicit_forces = explicit_forces
-        
+
         # Temporary buffers (non-persistent) matching parameter device and dtype
         nterms = self.global_atom_idx.shape[0]
         buf_device = self.k.device
@@ -239,14 +305,22 @@ class RepulsionCGForce(Force):
         self.term_to_pair = nn.parameter.Buffer(term_to_pair, persistent=True)
         self.global_atom_idx = nn.parameter.Buffer(global_atom_idx, persistent=True)
         self.term_to_system = nn.parameter.Buffer(term_to_system, persistent=True)
-        self.term_to_param_idx = nn.parameter.Buffer(term_to_param_idx, persistent=True) if term_to_param_idx is not None else None
+        self.term_to_param_idx = (
+            nn.parameter.Buffer(term_to_param_idx, persistent=True)
+            if term_to_param_idx is not None else None
+        )
         self.atom_types = nn.parameter.Buffer(atom_types, persistent=True)
+        if isinstance(scale, bool) or not isinstance(scale, (float, int)):
+            raise TypeError(f"scale must be a float or int, got {type(scale).__name__}")
+        scale = float(scale)
+        if not (scale > 0.0 and math.isfinite(scale)):
+            raise ValueError(f"scale must be finite and positive, got {scale}")
         self.scale = scale
 
         if "coef" not in kwarg_params:
             raise ValueError(
                 "RepulsionCGForce requires a per-pair 'coef' tensor in kwarg_params "
-                "(see fiumd.ensembles.build_repulsion_coefs)."
+                "(see fiumd.ensembles.lookup_pair_matrix / build_repulsion_coefs)."
             )
         if kwarg_params["coef"].shape != (self.term_to_pair.shape[0],):
             raise ValueError(
@@ -266,13 +340,18 @@ class RepulsionCGForce(Force):
 
         cutoff = kwarg_params.get("cutoff")
         if cutoff is not None:
+            if isinstance(cutoff, bool):
+                raise TypeError("cutoff must be float, int, Tensor, or None, got bool")
             if isinstance(cutoff, (float, int)):
-                if cutoff <= 0:
-                    raise ValueError(f"cutoff must be positive, got {cutoff}")
-                self.cutoff = float(cutoff)
+                cutoff_f = float(cutoff)
+                if cutoff_f != cutoff_f or cutoff_f <= 0:
+                    raise ValueError(f"cutoff must be positive and non-NaN, got {cutoff}")
+                self.cutoff = cutoff_f
             elif isinstance(cutoff, torch.Tensor):
-                if torch.any(cutoff <= 0):
-                    raise ValueError("cutoff values must be positive.")
+                if cutoff.dtype == torch.bool:
+                    raise TypeError("cutoff tensor must be numeric, not bool")
+                if bool(torch.isnan(cutoff).any()) or bool((cutoff <= 0).any()):
+                    raise ValueError("cutoff values must be positive and non-NaN.")
                 if cutoff.ndim == 0:
                     self.cutoff = float(cutoff.item())
                 elif cutoff.shape == (npairs,):
@@ -313,6 +392,15 @@ class RepulsionCGForce(Force):
         _, kwarg_params['B'] = system.params.get_AB()
         kwarg_params['cutoff'] = getattr(system, 'cutoff', None)
     
+        return kwarg_params
+
+    @classmethod
+    def prepare_kwarg_params(cls, ensemble, force_name: str, *, exclude_keys=()) -> dict:
+        excluded = set(exclude_keys) | {"B"}
+        kwarg_params = super().prepare_kwarg_params(
+            ensemble, force_name, exclude_keys=excluded
+        )
+        kwarg_params["coef"] = ensemble.lookup_pair_matrix(force_name, "B")
         return kwarg_params
     
     def forward(self, ensemble, inplace=True):
@@ -371,7 +459,33 @@ class TorchMDNetForce(Force):
         dtype=torch.float32,
         device="cpu",
         box=None,
+        charges=None,
+        spins=None,
     ):
+        """
+        Wrap a TorchMD-Net model as a batched FiuMD ``Force`` term.
+
+        Parameters
+        ----------
+        model : nn.Module
+            TorchMD-Net energy model taking ``(embeddings, pos, batch, box, ...)``.
+        embeddings : array-like or torch.Tensor
+            1-D integer bead/atomic embedding IDs of shape ``(total_atoms,)``.
+        batch : torch.Tensor
+            1-D integer tensor of shape ``(total_atoms,)`` mapping atoms to systems.
+        dtype : torch.dtype, optional
+            Floating-point precision for model evaluation (default: ``torch.float32``).
+        device : str or torch.device, optional
+            Target device for model and buffers (default: ``"cpu"``).
+        box : torch.Tensor or None, optional
+            Per-system diagonal box matrices of shape ``(nsystems, 3, 3)``, or ``None``.
+        charges, spins : array-like or torch.Tensor, optional
+            Per-system total molecular charge ``q`` and spin ``s``, shape
+            ``(nsystems,)``. Distinct from per-atom ``Parameters.charges``.
+            Passed to the model as ``q``/``s`` only when given (TensorNet uses
+            ``q`` as a molecule-wise property and ignores ``s``; other
+            TorchMD-Net models ignore them unless supported).
+        """
         super().__init__("TorchMDNet")
         self.dtype = dtype
         # Put model in eval mode and move to device and dtype
@@ -384,6 +498,10 @@ class TorchMDNetForce(Force):
         self.box = nn.parameter.Buffer(
             box.detach().to(device=device, dtype=self.dtype)
         ) if box is not None else None
+        if batch.ndim != 1:
+            raise ValueError(
+                f"TorchMDNetForce batch must be 1-D, got shape {tuple(batch.shape)}."
+            )
         emb = torch.as_tensor(embeddings).detach()
         if emb.is_floating_point() or emb.dtype == torch.bool:
             raise TypeError(
@@ -395,28 +513,65 @@ class TorchMDNetForce(Force):
                 f"got shape {tuple(emb.shape)}."
             )
         self.embeddings = nn.parameter.Buffer(emb.to(device=device, dtype=torch.long))
-        self.batch = nn.parameter.Buffer(batch.detach().to(device=device))
+        self.batch = nn.parameter.Buffer(batch.detach().to(device=device, dtype=torch.long))
+        nsystems = int(batch.max().item()) + 1 if batch.numel() else 0
+        self.charges = self._per_system(charges, "charges", nsystems, device)
+        self.spins = self._per_system(spins, "spins", nsystems, device)
+
+    def _per_system(self, values, name, nsystems, device):
+        if values is None:
+            return None
+        raw = torch.as_tensor(values).detach()
+        if raw.dtype == torch.bool:
+            raise TypeError(
+                f"TorchMDNetForce {name} must be numeric, not bool."
+            )
+        t = torch.as_tensor(values, dtype=self.dtype, device=device).detach()
+        if t.shape != (nsystems,):
+            raise ValueError(
+                f"TorchMDNetForce {name} must have shape ({nsystems},) (one value per system), "
+                f"got {tuple(t.shape)}."
+            )
+        if not torch.isfinite(t).all():
+            raise ValueError(f"TorchMDNetForce {name} must be finite.")
+        return nn.parameter.Buffer(t)
+
+    def _apply(self, fn, recurse=True):
+        probe_device = self.embeddings.device
+        super()._apply(fn, recurse=recurse)
+        probe = fn(torch.empty(0, device=probe_device, dtype=self.dtype))
+        if probe.is_floating_point():
+            self.dtype = probe.dtype
+        return self
 
     def forward(self, ensemble, inplace=True):
-        # Ensure positions require grad and match model dtype
-        pos = ensemble.positions.detach().to(dtype=self.dtype).clone().requires_grad_(True)
+        # Enable autograd explicitly so Force evaluation still works inside torch.no_grad()
+        with torch.enable_grad():
+            pos = ensemble.positions.detach().to(dtype=self.dtype).clone().requires_grad_(True)
 
-        # 1) Forward through model (normal grad tracking)
-        energy, _ = self.model(
-            self.embeddings,
-            pos,
-            self.batch,
-            self.box,
-        )
+            # 1) Forward through model (normal grad tracking); q/s only when set,
+            # so models without these arguments keep working
+            extra = {}
+            if self.charges is not None:
+                extra["q"] = self.charges
+            if self.spins is not None:
+                extra["s"] = self.spins
+            energy, _ = self.model(
+                self.embeddings,
+                pos,
+                self.batch,
+                self.box,
+                **extra,
+            )
 
-        # 2) Compute forces as negative gradient w.r.t. positions
-        forces = -torch.autograd.grad(
-            energy,
-            pos,
-            grad_outputs=torch.ones_like(energy),
-            create_graph=False,
-            retain_graph=False,
-        )[0]
+            # 2) Compute forces as negative gradient w.r.t. positions
+            forces = -torch.autograd.grad(
+                energy,
+                pos,
+                grad_outputs=torch.ones_like(energy),
+                create_graph=False,
+                retain_graph=False,
+            )[0]
 
         # 3) Accumulate into the ensemble
         energy = energy.detach().reshape(ensemble.nsystems).to(dtype=ensemble.energy.dtype)
@@ -464,9 +619,11 @@ class ExternalNNPForce(Force):
         if not callable(model):
             raise TypeError(f"model must be callable, got {type(model).__name__}")
         if cutoff is not None:
+            if isinstance(cutoff, bool):
+                raise TypeError("cutoff must be a float, int, or None, got bool")
             cutoff = float(cutoff)
-            if cutoff <= 0:
-                raise ValueError(f"cutoff must be positive, got {cutoff}")
+            if not (math.isfinite(cutoff) and cutoff > 0):
+                raise ValueError(f"cutoff must be finite and positive, got {cutoff}")
         self.dtype = dtype
         self.returns_forces = bool(returns_forces)
         self.cutoff_upper = cutoff
@@ -484,9 +641,24 @@ class ExternalNNPForce(Force):
             for p in self.model.parameters():
                 p.requires_grad_(False)
 
+    def _apply(self, fn, recurse=True):
+        probe_device = "cpu"
+        if isinstance(self.model, nn.Module):
+            first_tensor = next(
+                (t for t in (*self.model.parameters(), *self.model.buffers())),
+                None,
+            )
+            if first_tensor is not None:
+                probe_device = first_tensor.device
+        super()._apply(fn, recurse=recurse)
+        if self.dtype is not None:
+            probe = fn(torch.empty(0, device=probe_device, dtype=self.dtype))
+            if probe.is_floating_point():
+                self.dtype = probe.dtype
+        return self
+
     def forward(self, ensemble, inplace=True):
         model_dtype = self.dtype or ensemble.dtype
-        pos = ensemble.positions.detach().to(dtype=model_dtype).clone().requires_grad_(True)
         box = (
             None
             if ensemble._box_vectors is None
@@ -494,20 +666,24 @@ class ExternalNNPForce(Force):
         )
         batch = ensemble.atom_to_system
 
-        if self.returns_forces:
-            energy, forces = self.model(pos, batch, box)
-        else:
-            energy = self.model(pos, batch, box)
-            if energy.requires_grad:
-                forces = -torch.autograd.grad(
-                    energy,
-                    pos,
-                    grad_outputs=torch.ones_like(energy),
-                    create_graph=False,
-                    retain_graph=False,
-                )[0]
+        # Enable autograd explicitly when forces come from -dE/dR so torch.no_grad()
+        # does not silently zero out forces.
+        with torch.enable_grad():
+            pos = ensemble.positions.detach().to(dtype=model_dtype).clone().requires_grad_(True)
+            if self.returns_forces:
+                energy, forces = self.model(pos, batch, box)
             else:
-                forces = torch.zeros_like(pos)
+                energy = self.model(pos, batch, box)
+                if energy.requires_grad:
+                    forces = -torch.autograd.grad(
+                        energy,
+                        pos,
+                        grad_outputs=torch.ones_like(energy),
+                        create_graph=False,
+                        retain_graph=False,
+                    )[0]
+                else:
+                    forces = torch.zeros_like(pos)
 
         energy = energy.detach().reshape(ensemble.nsystems).to(dtype=ensemble.energy.dtype)
         forces = forces.detach().to(dtype=ensemble.forces.dtype)
@@ -544,7 +720,10 @@ class DihedralForce(Force):
 
         self.global_atom_idx = nn.parameter.Buffer(global_atom_idx, persistent=True)
         self.term_to_system = nn.parameter.Buffer(term_to_system, persistent=True)
-        self.term_to_param_idx = nn.parameter.Buffer(term_to_param_idx, persistent=True)
+        self.term_to_param_idx = (
+            nn.parameter.Buffer(term_to_param_idx, persistent=True)
+            if term_to_param_idx is not None else None
+        )
 
         self.k = nn.parameter.Buffer(kwarg_params['params'][:, 0], persistent=True)
         self.phi0 = nn.parameter.Buffer(kwarg_params['params'][:, 1], persistent=True)
@@ -558,7 +737,10 @@ class DihedralForce(Force):
         self.forces = nn.parameter.Buffer(torch.empty((nterms, 4, 3), device=buf_device, dtype=buf_dtype), persistent=False)
         # Bond vectors [r_a - r_b, r_b - r_c, r_c - r_d] of each dihedral
         self.vecs = nn.parameter.Buffer(torch.empty((nterms, 3, 3), device=buf_device, dtype=buf_dtype), persistent=False)
-        self._pbc_offset = nn.parameter.Buffer(torch.empty((nterms, 3, 3), device=buf_device, dtype=buf_dtype), persistent=False)
+        self._pbc_offset = nn.parameter.Buffer(
+            torch.empty((nterms, 3, 3), device=buf_device, dtype=buf_dtype),
+            persistent=False,
+        )
 
 
     @classmethod
@@ -611,20 +793,7 @@ class DihedralForce(Force):
     def methods_info(self):
         fiumd.utils.methods_info(self)
 
-# def requires_grad_positions(force_fn: Force):
-#     def wrapper(ensemble, *args, **kwargs):
-#         # 1. Turn on gradient tracking
-#         ensemble.positions.requires_grad_(True)
-        
-#         # 2. Call the force function
-#         result = force_fn(ensemble, *args, **kwargs)
 
-#         # 3. Detach to allow in-place MD integration
-#         ensemble.positions = ensemble.positions.detach()
-
-#         return result
-#     return wrapper
-        
 def evaluate_torsion_into(
     pot: torch.Tensor,
     forces: torch.Tensor,  # shape (n_terms, 4, 3)

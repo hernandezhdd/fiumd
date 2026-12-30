@@ -1,27 +1,29 @@
 '''
-Paper figures of task A3 (temperature ladder), FiuMD against TorchMD. One figure per file,
+Paper figures of task A3 (temperature ladder): FiuMD, TorchMD and AMARO. One figure per file,
 one panel per protein, target temperature on the x axis.
 
   a3_mean_T         <T> minus the target temperature (has to be zero)
   a3_sigma          std of T over the canonical value T sqrt(2/3N) (has to be one)
   a3_distribution   density of T / T_target against the canonical Gamma(3N/2), the four T pooled
-  a3_epot           mean potential energy
+  a3_epot           mean potential energy (CG model only: the AMARO energy has another zero)
   a3_rmsd           mean C-alpha RMSD to the experimental structure
-  a3_angles         frames with a CA-CA-CA angle above 170 degrees
+  a3_angles         frames with a CA-CA-CA angle above 170 degrees (CG model only)
 
 Also writes a3_ladder.csv, one row per (protein, target T, engine).
 
-Reads the runs of heterogeneous_ensemble.py in results/sistemas_multiples:
+Reads what run_ladder.sh leaves in results/v0.2; the engines that are missing are skipped:
 
-  a3_escalera_fiumd_{1..4}     Latin square: every run holds the four temperatures at once,
-                               one per protein
-  a3_escalera_torchmd_T{T}     one homogeneous run per temperature
+  fiumd/a3/run_{1..4}      CG model, mixed batches in FiuMD
+  torchmd/a3/run_{1..4}    CG model, one batch per protein in TorchMD
+  amaro/a3/run_{1..4}      AMARO, mixed batches in FiuMD
+  amaro/a3/ref_*           AMARO, one batch per protein in FiuMD
 
-The engines are NOT paired: different number of replicas and different initial state. What is
-compared are averages, each with its own error.
+FiuMD against TorchMD compares engines; AMARO mixed against AMARO per protein compares batches.
+The CG model and AMARO share only T: do not compare their Epot or RMSD. The trajectories are not
+paired: what is compared are averages, each with its own error.
 
     python benchmark/fig_a3_paper.py
-    python benchmark/fig_a3_paper.py --discard_ps 50 --plateau_ps 10 25 50 --outdir results/sistemas_multiples/figures
+    python benchmark/fig_a3_paper.py --engines fiumd torchmd --discard_ps 100
 '''
 import argparse
 import csv
@@ -35,17 +37,22 @@ from scipy.stats import gamma as gamma_dist, kstest
 
 # Same style as the A2 and temperature-spike figures
 from fig_a2_paper import MM, SPECIES, TEXT, WIDTH, axes_style, save
-from fig_temp_spikes_paper import ENGINES, GAP_PS, QUANTILE, find_spikes
+from fig_temp_spikes_paper import ENGINES as CG_ENGINES, GAP_PS, QUANTILE, find_spikes
 from fig_sistemas_multiples import REFERENCIAS, REPO_ROOT, leer_corrida, referencia_ca, rmsd
 
 HEIGHT = 115 * MM
 # Engines are shifted this much in x so that their error bars do not overlap
-SHIFT_K = {'fiumd': -4.0, 'torchmd': 4.0}
+SHIFT_K = {'fiumd': -6.0, 'torchmd': -2.0, 'amaro': 2.0, 'amaro_ref': 6.0}
+ENGINES = {**CG_ENGINES,
+           'amaro':     ('AMARO, mixed',       '#1b9e77', '-',         '^'),
+           'amaro_ref': ('AMARO, per protein', '#7a5195', (0, (4, 3)), 'D')}
+# Engine that each one is compared with
+REFERENCE = {'fiumd': 'torchmd', 'amaro': 'amaro_ref'}
 # Same angle as results/temp_spikes/notes_causa_picos.md
 ANGLE_DEG = 170.0
 N_BOOT = 2000
-# Error of <T>: plateau of the block curve over these block lengths (ps), each leaving at least
-# MIN_BLOCKS blocks. BLOCK_CURVE_PS are the lengths drawn in a3_block_sem
+# Error of <T>: plateau of the block curve over these block lengths (ps), each has to leave at
+# least MIN_BLOCKS blocks. BLOCK_CURVE_PS are the lengths drawn in a3_block_sem
 PLATEAU_PS = (10.0, 25.0, 50.0)
 MIN_BLOCKS = 10
 BLOCK_CURVE_PS = (0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0)
@@ -67,33 +74,50 @@ def max_angle(pos):
     return np.degrees(np.arccos(np.clip(cos, -1.0, 1.0))).max(-1)
 
 
-def load(base, device, discard_ps):
+def ca_index(key):
     '''
-    Folder with the a3_escalera_* runs -> {(protein, target T, engine): dict} with temp, epot and
-    angle (frame, replica) and rmsd (replica, frame). The first `discard_ps` are dropped: Epot and
-    RMSD start far from the equilibrium of each temperature
+    Positions of the C-alphas in the heavy-atom AMARO structure
+    '''
+    from moleculekit.molecule import Molecule
+    return np.flatnonzero(Molecule(str(REPO_ROOT / 'datos' / 'amaro' / key / f'{key}_noh.pdb')).name == 'CA')
+
+
+def load(base, device, engines, discard_ps, discard_ps_amaro):
+    '''
+    results/v0.2 -> {(protein, target T, engine): dict} with temp, epot and angle (frame, replica)
+    and rmsd (replica, frame). The first `discard_ps` are dropped: Epot and RMSD start far from
+    the equilibrium of each temperature
     '''
     groups = {}
-    for run_dir in sorted(Path(base).glob('a3_escalera_*')):
-        if not (run_dir / 'COMPLETED').exists():
-            print(f'skipping {run_dir.name}: no COMPLETED file')
-            continue
-        cfg, trajs = leer_corrida(run_dir)
-        for key, d in trajs.items():
-            group = (key, float(d['temp_obj']), cfg['engine'])
-            if group in groups:
-                raise SystemExit(f'{group} is in two runs ({run_dir.name})')
-            ref = referencia_ca(REPO_ROOT / 'datos' / 'experimental_structures' / REFERENCIAS[key])
-            time_ps = d['steps'] * d['dt'] / 1000.0
-            keep = time_ps > discard_ps
-            if keep.sum() < 2:
-                raise SystemExit(f'{group}: --discard_ps {discard_ps} leaves no frames')
-            groups[group] = dict(
-                natoms=d['pos'].shape[2], run=run_dir.name, time_ps=time_ps[keep],
-                temp=d['temp'][keep].astype(np.float64), epot=d['epot'][keep].astype(np.float64),
-                rmsd=rmsd(d['pos'], ref, device)[:, keep], angle=max_angle(d['pos'])[keep])
+    for engine in engines:
+        folder, pattern = ('amaro', 'ref_*') if engine == 'amaro_ref' else (engine, 'run_*')
+        amaro = folder == 'amaro'
+        discard = discard_ps_amaro if amaro else discard_ps
+        for run_dir in sorted((Path(base) / folder / 'a3').glob(pattern)):
+            if not (run_dir / 'COMPLETED').exists():
+                print(f'skipping {folder}/a3/{run_dir.name}: no COMPLETED file')
+                continue
+            cfg, trajs = leer_corrida(run_dir)
+            if cfg['engine'] != folder:
+                raise SystemExit(f"{run_dir} is a {cfg['engine']} run")
+            for key, d in trajs.items():
+                group = (key, float(d['temp_obj']), engine)
+                if group in groups:
+                    raise SystemExit(f'{group} is in two runs ({run_dir.name})')
+                ref = referencia_ca(REPO_ROOT / 'datos' / 'experimental_structures' / REFERENCIAS[key])
+                ca = d['pos'][:, :, ca_index(key)] if amaro else d['pos']
+                if ca.shape[2] != ref.shape[2]:
+                    raise SystemExit(f'{group}: {ca.shape[2]} C-alphas, the structure has {ref.shape[2]}')
+                time_ps = d['steps'] * d['dt'] / 1000.0
+                keep = time_ps > discard
+                if keep.sum() < 2:
+                    raise SystemExit(f'{group}: discarding {discard} ps leaves no frames')
+                groups[group] = dict(
+                    natoms=d['pos'].shape[2], run=run_dir.name, time_ps=time_ps[keep],
+                    temp=d['temp'][keep].astype(np.float64), epot=d['epot'][keep].astype(np.float64),
+                    rmsd=rmsd(ca, ref, device)[:, keep], angle=max_angle(ca)[keep])
     if not groups:
-        raise SystemExit(f'no complete a3_escalera_* runs in {base}')
+        raise SystemExit(f'no complete ladder runs of {engines} in {base}')
     return groups
 
 
@@ -111,16 +135,17 @@ def block_sem(x, frame_ps, block_ps):
 def block_mean(x, time_ps, plateau_ps):
     '''
     Mean of x (frame, replica) and its error at the plateau of the block curve (Flyvbjerg and
-    Petersen): the largest block SEM over the block lengths in `plateau_ps` that still leave
-    MIN_BLOCKS blocks. Valid when those blocks are much longer than the correlation time: true
+    Petersen): the largest block SEM over the block lengths in `plateau_ps`. Stops if one of
+    them leaves less than MIN_BLOCKS blocks. Valid when those blocks are much longer than the correlation time: true
     for T (tau_int 0.4 to 0.9 ps in these runs), not for Epot or RMSD
     '''
     frame_ps = time_ps[1] - time_ps[0]
     sems = [block_sem(x, frame_ps, b) for b in plateau_ps]
-    sems = [s for s, n in sems if n >= MIN_BLOCKS]
-    if not sems:
-        raise SystemExit(f'no block length in {plateau_ps} ps leaves {MIN_BLOCKS} blocks')
-    return x.mean(), max(sems)
+    for b, (_, n) in zip(plateau_ps, sems):
+        if n < MIN_BLOCKS:
+            raise SystemExit(f'blocks of {b:g} ps leave {n} blocks, the minimum is {MIN_BLOCKS}: '
+                             f'change --plateau_ps or --discard_ps')
+    return x.mean(), max(s for s, _ in sems)
 
 
 def tau_int(x, frame_ps):
@@ -146,6 +171,15 @@ def replica_mean(x):
     return m.mean(), m.std(ddof=1) / np.sqrt(m.size)
 
 
+def half_drift(x):
+    '''
+    Mean of the second half minus mean of the first one, x (frame, replica), with its error over
+    replicas. Far from zero: the run was still relaxing after the discarded time
+    '''
+    half = x.shape[0] // 2
+    return replica_mean((x[half:].mean(0) - x[:half].mean(0))[:, None])
+
+
 def analyse(groups, plateau_ps, rng):
     '''
     Adds to each group the (value, error) pairs that the figures plot
@@ -169,15 +203,15 @@ def analyse(groups, plateau_ps, rng):
         g.update(mean_T=(mean - t0, err), tau_T=tau_int(temp, frame_ps),
                  block_curve=[(b, s / curve[0][1][0], n) for b, (s, n) in curve], sigma=(temp.std() / sigma, np.std(boot) / sigma),
                  sigma_no_spikes=temp[~mask].std() / sigma, spikes=int(count.sum()), max_T=temp.max(),
-                 ks_p=ks.pvalue, epot=replica_mean(g['epot'].T), rmsd_mean=replica_mean(g['rmsd']),
+                 ks_p=ks.pvalue, epot=replica_mean(g['epot'].T), epot_drift=half_drift(g['epot']), rmsd_mean=replica_mean(g['rmsd']),
                  angles=replica_mean(100.0 * (g['angle'] > ANGLE_DEG).T))
     return groups
 
 
 def table(groups):
     '''
-    One row per (protein, target T, engine). The FiuMD rows also carry the difference between
-    engines over its combined error
+    One row per (protein, target T, engine). The mixed rows also carry the difference with their
+    REFERENCE over its combined error
     '''
     rows = []
     for key in SPECIES:
@@ -193,14 +227,16 @@ def table(groups):
                            sigma_over_canonical=g['sigma'][0], sigma_err=g['sigma'][1],
                            sigma_no_spikes=g['sigma_no_spikes'], spikes=g['spikes'], max_T=g['max_T'],
                            ks_p=g['ks_p'], epot=g['epot'][0], epot_err=g['epot'][1],
+                           epot_drift=g['epot_drift'][0], epot_drift_err=g['epot_drift'][1],
                            rmsd=g['rmsd_mean'][0], rmsd_err=g['rmsd_mean'][1],
                            pct_frames_angle=g['angles'][0], pct_frames_angle_err=g['angles'][1])
-                other = groups.get((key, t0, 'torchmd'))
-                for name, field in (('z_engines_T', 'mean_T'), ('z_engines_epot', 'epot'),
-                                    ('z_engines_rmsd', 'rmsd_mean'), ('z_engines_angle', 'angles')):
+                other = groups.get((key, t0, REFERENCE.get(engine)))
+                for name, field in (('z_reference_T', 'mean_T'), ('z_reference_epot', 'epot'),
+                                    ('z_reference_rmsd', 'rmsd_mean'), ('z_reference_angle', 'angles')):
                     row[name] = ''
-                    if engine == 'fiumd' and other is not None:
-                        row[name] = (g[field][0] - other[field][0]) / np.hypot(g[field][1], other[field][1])
+                    if other is not None:
+                        err = np.hypot(g[field][1], other[field][1])
+                        row[name] = (g[field][0] - other[field][0]) / err if err > 0 else ''
                 rows.append(row)
     return rows
 
@@ -219,11 +255,15 @@ def engine_handles(groups):
             for engine, (label, color, _, marker) in ENGINES.items() if any(e == engine for _, _, e in groups)]
 
 
-def plot_against_T(groups, field, ylabel, outdir, name, reference=None, symmetric=False):
+def plot_against_T(groups, field, ylabel, outdir, name, reference=None, symmetric=False,
+                  engines=tuple(ENGINES)):
     '''
     `field` (value, error) against the target temperature, one panel per protein. `reference` is
     the horizontal line of what it has to give; without one, a thin line joins the points
     '''
+    groups = {g: v for g, v in groups.items() if g[2] in engines}
+    if not groups:
+        return
     species = [k for k in SPECIES if any(kk == k for kk, _, _ in groups)]
     fig, axes = plt.subplots(2, 2, figsize=(WIDTH, HEIGHT), layout='constrained')
     for ax, key, letter in zip(axes.flat, species, 'abcd'):
@@ -264,16 +304,18 @@ def plot_distribution(groups, outdir):
     fig, axes = plt.subplots(2, 2, figsize=(WIDTH, HEIGHT), layout='constrained')
     for ax, key, letter in zip(axes.flat, species, 'abcd'):
         panel_title(ax, groups, key, letter)
-        n = next(g['natoms'] for (k, _, _), g in groups.items() if k == key)
-        canonical = gamma_dist(a=1.5 * n, scale=2 / (3 * n))
-        lo, hi = canonical.ppf([1e-4, 1 - 1e-4])
-        bins = np.linspace(lo, hi, 45)
+        # The CG model and AMARO have different number of atoms: one canonical curve each
+        sizes = sorted({g['natoms'] for (k, _, _), g in groups.items() if k == key})
+        canonical = [gamma_dist(a=1.5 * n, scale=2 / (3 * n)) for n in sizes]
+        lo, hi = canonical[0].ppf([1e-4, 1 - 1e-4])
+        bins = np.linspace(lo, hi, 45 if len(sizes) == 1 else 120)
         for engine, (label, color, ls, _) in ENGINES.items():
             ratio = [(g['temp'] / t0).ravel() for (k, t0, e), g in groups.items() if k == key and e == engine]
             if ratio:
                 ax.hist(np.concatenate(ratio), bins=bins, density=True, histtype='step', color=color, lw=1.2, ls=ls)
         grid = np.linspace(lo, hi, 400)
-        ax.plot(grid, canonical.pdf(grid), color=TEXT, lw=1.0, ls=':')
+        for c in canonical:
+            ax.plot(grid, c.pdf(grid), color=TEXT, lw=1.0, ls=':')
         ax.set_xlim(lo, hi)
         ax.set_ylim(0, None)
         axes_style(ax)
@@ -281,7 +323,8 @@ def plot_distribution(groups, outdir):
         ax.set_xlabel(r'$T\,/\,T_{target}$')
     for ax in axes[:, 0]:
         ax.set_ylabel('Probability density')
-    axes.flat[0].legend(handles=[Line2D([], [], color=c, ls=ls, lw=1.2, label=l) for l, c, ls, _ in ENGINES.values()]
+    axes.flat[0].legend(handles=[Line2D([], [], color=c, ls=ls, lw=1.2, label=l)
+                                 for e, (l, c, ls, _) in ENGINES.items() if any(e == ee for _, _, ee in groups)]
                         + [Line2D([], [], color=TEXT, lw=1.0, ls=':', label='canonical')], loc='upper right')
     save(fig, outdir, 'a3_distribution')
 
@@ -319,11 +362,13 @@ def plot_block_curve(groups, outdir):
 
 
 if __name__ == '__main__':
-    base = REPO_ROOT / 'results' / 'sistemas_multiples'
+    base = REPO_ROOT / 'results' / 'v0.2'
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--base', default=str(base), help='folder with the a3_escalera_* runs')
-    p.add_argument('--outdir', default=str(base / 'figures'))
-    p.add_argument('--discard_ps', type=float, default=50.0, help='equilibration that is not analysed')
+    p.add_argument('--base', default=str(base), help='folder with <engine>/a3')
+    p.add_argument('--engines', nargs='+', choices=list(ENGINES), default=list(ENGINES))
+    p.add_argument('--outdir', default=str(base / 'figures' / 'a3'))
+    p.add_argument('--discard_ps', type=float, default=100.0, help='equilibration that is not analysed')
+    p.add_argument('--discard_ps_amaro', type=float, default=50.0, help='same, for the AMARO runs')
     p.add_argument('--plateau_ps', type=float, nargs='+', default=list(PLATEAU_PS),
                    help='block lengths whose largest SEM is the error of <T>')
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
@@ -331,16 +376,18 @@ if __name__ == '__main__':
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    groups = analyse(load(args.base, args.device, args.discard_ps), args.plateau_ps, np.random.default_rng(0))
+    groups = analyse(load(args.base, args.device, args.engines, args.discard_ps, args.discard_ps_amaro), args.plateau_ps, np.random.default_rng(0))
 
     plot_against_T(groups, 'mean_T', r'$\langle T \rangle - T_{target}$ (K)', outdir, 'a3_mean_T',
                    reference=0.0, symmetric=True)
     plot_against_T(groups, 'sigma', r'$\sigma_T\,/\,\sigma_T^{canonical}$', outdir, 'a3_sigma', reference=1.0)
     plot_distribution(groups, outdir)
     plot_block_curve(groups, outdir)
-    plot_against_T(groups, 'epot', 'Mean potential energy (kcal/mol)', outdir, 'a3_epot')
+    plot_against_T(groups, 'epot', 'Mean potential energy (kcal/mol)', outdir, 'a3_epot',
+                   engines=tuple(CG_ENGINES))
     plot_against_T(groups, 'rmsd_mean', r'Mean C$\alpha$ RMSD (Å)', outdir, 'a3_rmsd')
-    plot_against_T(groups, 'angles', f'Frames with angle > {ANGLE_DEG:g}° (%)', outdir, 'a3_angles')
+    plot_against_T(groups, 'angles', f'Frames with angle > {ANGLE_DEG:g}° (%)', outdir, 'a3_angles',
+                   engines=tuple(CG_ENGINES))
 
     rows = table(groups)
     with open(outdir / 'a3_ladder.csv', 'w', newline='') as f:
@@ -349,10 +396,10 @@ if __name__ == '__main__':
         writer.writerows(rows)
     print(outdir / 'a3_ladder.csv')
 
-    print(f"\n{'protein':8s} {'T':>4s} {'engine':8s} {'rep':>4s} {'<T>-T':>7s} {'err':>5s} {'z':>6s} "
-          f"{'sigma':>6s} {'no spk':>6s} {'spikes':>6s} {'KS p':>6s} {'Epot':>8s} {'RMSD':>6s} {'angle %':>8s}")
+    print(f"\n{'protein':8s} {'T':>4s} {'engine':9s} {'rep':>4s} {'<T>-T':>7s} {'err':>5s} {'z':>6s} "
+          f"{'sigma':>6s} {'no spk':>6s} {'spikes':>6s} {'max T':>6s} {'KS p':>6s} {'Epot':>9s} {'drift':>6s} {'err':>5s} {'RMSD':>6s} {'angle %':>8s}")
     for r in rows:
-        print(f"{r['protein']:8s} {r['target_T']:4.0f} {r['engine']:8s} {r['replicas']:4d} "
+        print(f"{r['protein']:8s} {r['target_T']:4.0f} {r['engine']:9s} {r['replicas']:4d} "
               f"{r['mean_T_minus_target']:7.2f} {r['mean_T_err']:5.2f} {r['z_target']:6.2f} "
-              f"{r['sigma_over_canonical']:6.3f} {r['sigma_no_spikes']:6.3f} {r['spikes']:6d} {r['ks_p']:6.3f} "
-              f"{r['epot']:8.2f} {r['rmsd']:6.2f} {r['pct_frames_angle']:8.2f}")
+              f"{r['sigma_over_canonical']:6.3f} {r['sigma_no_spikes']:6.3f} {r['spikes']:6d} {r['max_T']:6.0f} {r['ks_p']:6.3f} "
+              f"{r['epot']:9.2f} {r['epot_drift']:6.2f} {r['epot_drift_err']:5.2f} {r['rmsd']:6.2f} {r['pct_frames_angle']:8.2f}")

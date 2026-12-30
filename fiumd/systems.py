@@ -1,11 +1,10 @@
+import math
 import torch
 import torch.nn as nn
-# from fiumd.forces import Force
 import fiumd.forces
 import fiumd.utils
 import fiumd.parameters
 import numpy as np
-from typing import Type
 import moleculekit.molecule
 from typing import Optional
 
@@ -13,7 +12,6 @@ class System(nn.Module):
     def __init__(self,
                  molecule: Optional[moleculekit.molecule.Molecule],
                  force_terms: list[str],
-                 # params: dict[str, dict[str, torch.Tensor]],
                  params: fiumd.parameters.Parameters,
                  box,
                  cutoff: Optional[float] = None,
@@ -22,15 +20,17 @@ class System(nn.Module):
         """
         Parameters
         ----------
-
-        box : torch.Tensor, shape (3,), or None
-            Side lengths (Å) of the orthorhombic periodic box. None for a
-            non-periodic (isolated, vacuum) system.
-        molecule: molecule in system (moleculekit.molecule.Molecule)
+        molecule : moleculekit.molecule.Molecule or None
+            Molecule defining topology (bonds, dihedrals, atom types), or None
+            when topology comes solely from ``params``.
         force_terms : list of str
             Names of fiumd.forces.Force subclasses active for this system,
             e.g. ['BondForce', 'RepulsionCGForce', 'DihedralForce'].
-        params: fiumd.parameters.Parameters
+        params : fiumd.parameters.Parameters
+            Force-field and mass parameters for this system.
+        box : array-like or torch.Tensor of shape (3,), or None
+            Side lengths (Å) of the orthorhombic periodic box. None for a
+            non-periodic (isolated, vacuum) system.
         cutoff : float or None, optional
             Cutoff distance (in Å) for nonbonded interactions in this system (default: None).
         exclusions : int or array-like of shape (n_excl, 2), optional
@@ -45,7 +45,11 @@ class System(nn.Module):
         super().__init__()
 
         if cutoff is not None:
+            if isinstance(cutoff, bool):
+                raise TypeError("cutoff must be a float, int, scalar Tensor, or None, got bool")
             if isinstance(cutoff, torch.Tensor):
+                if cutoff.dtype == torch.bool:
+                    raise TypeError("cutoff tensor must be numeric, not bool")
                 if cutoff.ndim != 0:
                     raise ValueError(f"System cutoff must be a scalar, got tensor of shape {tuple(cutoff.shape)}")
                 cutoff = float(cutoff.item())
@@ -53,15 +57,18 @@ class System(nn.Module):
                 cutoff = float(cutoff)
             else:
                 raise TypeError(f"cutoff must be a float, int, scalar Tensor, or None, got {type(cutoff)}")
-            if cutoff <= 0:
-                raise ValueError(f"cutoff must be positive, got {cutoff}")
+            if not (math.isfinite(cutoff) and cutoff > 0):
+                raise ValueError(f"cutoff must be finite and positive, got {cutoff}")
 
         if box is None:
             self.periodic = False
-            box = torch.zeros(3)                # internal convention: zeros = no box
+            box = torch.zeros(3, dtype=torch.float64)   # internal convention: zeros = no box
         else:
             self.periodic = True
-            box = torch.as_tensor(box)
+            raw_box = torch.as_tensor(box)
+            if raw_box.dtype == torch.bool:
+                raise TypeError("box must be numeric, not bool.")
+            box = torch.as_tensor(box, dtype=torch.float64).detach()
             if box.shape != (3,):
                 raise ValueError(f"box must have shape (3,) (or be None for a non-periodic "
                                  f"system), got {tuple(box.shape)}")
@@ -134,12 +141,13 @@ class System(nn.Module):
         params_by_force = {}
 
         for force_name in self.force_terms:
-
+            if force_name not in fiumd.forces.Force.registry:
+                raise KeyError(
+                    f"Unknown force term {force_name!r}. Registered forces: "
+                    f"{sorted(fiumd.forces.Force.registry)}."
+                )
             force_cls = fiumd.forces.Force.registry[force_name]
-            # kwargs = self.params[force_name]
-
-            params = force_cls.build_params(self)# , **kwargs)
-            
+            params = force_cls.build_params(self)
             params_by_force[force_name] = params
 
         return params_by_force

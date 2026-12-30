@@ -8,7 +8,7 @@ class YamlForcefield(_ForceFieldBase):
     def __init__(self, mol, prm):
         self.mol = mol
         with open(prm, "r") as f:
-            self.prm = yaml.load(f, Loader=yaml.FullLoader)
+            self.prm = yaml.safe_load(f)
 
     def _get_x_variants(self, atomtypes):
         from itertools import product
@@ -82,10 +82,6 @@ class YamlForcefield(_ForceFieldBase):
 
     def get_14(self, at1, at2, at3, at4):
         params = self.get_parameters("dihedrals", [at1, at2, at3, at4])
-
-        terms = []
-        for term in params["terms"]:
-            terms.append([term["phi_k"], radians(term["phase"]), term["per"]])
 
         lj1 = self.get_parameters("lj", [at1])
         lj4 = self.get_parameters("lj", [at4])

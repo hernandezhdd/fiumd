@@ -11,6 +11,8 @@ import json
 from collections import Counter
 import os
 import signal 
+import hashlib
+from importlib import metadata
 #ROOTS AND PARAMETERS 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -33,8 +35,14 @@ EMBEDDINGS = {"CAA": 1, "CAG": 2, "CAF": 3, "CAY": 4, "CAD": 5, "CAE": 6, "CAW":
 RESUME_CHECK = ['engine', 'composition', 'temp', 'temps', 'dt', 'dts', 'gamma', 'gammas', 'nnp', 'steps', 'stride', 'seed', 'device', 'initial_state', 'precision']
 
 PRECISIONS = {'float32': torch.float32, 'float64': torch.float64}
+NNP_CHOICES = ['multiprotein']
+DEFAULT_NNP = 'multiprotein'
 
+#AMARO SUPPORT 
 
+AMARO_CKPT = 'amaro_v1.0.ckpt'
+CG_BOND_RANGE = (2.5, 5.5)
+AMARO_BOND_RANGE = (1.2, 1.8)
 
 def parse_composition(text):
     """
@@ -75,20 +83,17 @@ def load_common_data(molecule_name, molecule_long_name, datos_dir):
     forcefield = f"{datos_dir}/{molecule_name}/{molecule_name}_prior_force_field.yaml"
     topology = f"{datos_dir}/{molecule_name}/{molecule_name}.psf"
     starting_xtc = f"{datos_dir}/{molecule_name}/{molecule_name}_kcenters_32clusters_coords.xtc"
-    coord_file = f"{datos_dir}/{molecule_name}/{molecule_long_name}_5120_ca_coords.npy"
     embeddings_path = f"{datos_dir}/{molecule_name}/{molecule_long_name}_ca_embeddings.npy"
     model_path = f"{datos_dir}/{molecule_name}/model_modified.ckpt"
 
     mol = Molecule(topology)
     mol.read(starting_xtc)
 
-    full_coords = np.load(coord_file)
     embeddings_raw = np.load(embeddings_path).astype(int)
 
     return dict(
         mol=mol,
         forcefield=forcefield,
-        full_coords=full_coords,
         embeddings_raw=embeddings_raw,
         model_path=model_path,
     )
@@ -113,7 +118,6 @@ def load_molecules(composition, datos_dir):
             sys.exit(f"{key}: hay masas <= 0 en el psf ({np.unique(masas)}). "
                      f"Hay que llenarlas antes de correr")
     return commons
-
 
 def split_by_system(flat, natoms_per_system):
     """
@@ -175,6 +179,9 @@ def check_bonds(init_positions, mol, bond_range= (2.5, 5.5)):
 
     return 
 
+def bond_range_of (common):
+    return AMARO_BOND_RANGE if 'coords' in common else CG_BOND_RANGE
+
 def make_initial_state (commons, composition, temps, seed):
     '''
     Positions and velocities for molecule, identical for multiprotein systems and reference. 
@@ -193,11 +200,14 @@ def make_initial_state (commons, composition, temps, seed):
 
             mol = commons[key]['mol']
 
-            pos = sample_initial_positions(mol, k, rng)
-            check_bonds(pos, mol)
+            if 'coords' in commons[key]:
+                pos = np.repeat(commons[key]['coords'][:,:,None], k, axis=2)
+            else:
+                pos = sample_initial_positions(mol, k, rng)
+            
+            check_bonds(pos, mol, bond_range_of(commons[key]))
 
             mass = torch.tensor(mol.masses).unsqueeze(1).float()
-
             vel = sample_initial_velocities(mass, temps[key], k)
 
             pos_per_mol[key] = pos
@@ -733,11 +743,56 @@ def stop_on_sigterm(*_):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     sys.exit(143)
 
+def nnp_info(args):
+    '''
+    Path and MD5 of the checkpoint that load_nnp reads
+    '''
+
+    if getattr(args, 'engine', None) == 'amaro':
+        path = Path (args.datos_dir) / 'amaro' / AMARO_CKPT
+    else:
+        path = Path (args.datos_dir) / args.nnp / 'model_modified.ckpt'
+
+    return dict (nnp_checkpoint = str (path),
+                 nnp_md5 = hashlib.md5(path.read_bytes()).hexdigest()) 
+
+def set_numerics(deterministic=False):
+    '''
+    Turns TF32 off. With deterministic=True, torch also uses deterministic operations.
+    '''
+
+    torch.backends.cuda.matmul.allow_tf32 = False 
+    torch.backends.cudnn.allow_tf32 = False
+
+    if deterministic == True:
+        os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
+        torch.use_deterministic_algorithms(True, warn_only = True)
+
+def runtime_info():
+    '''
+    Numerical settings and package versions for config.json
+    '''
+    info = dict(tf32_matmul= torch.backends.cuda.matmul.allow_tf32,
+                tf32_cudnn = torch.backends.cudnn.allow_tf32, 
+                deterministic = torch.are_deterministic_algorithms_enabled())
+
+    for package in ('torchmd', 'torchmd-net', 'moleculekit'):
+        
+        try:
+            version = metadata.version(package)
+        except metadata.PackageNotFoundError:
+            version = None
+        info[package.replace('-','')+ '_version'] = version
+
+    return info
+
 def write_config (args, run_dir):
     import subprocess
     import fiumd
 
     config = dict (vars(args))
+    config.update(nnp_info(args))
+    config.update(runtime_info())
     config['torch_version'] = torch.__version__
     config['gpu'] = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
     config['fiumd_commit'] = subprocess.run(['git', '-C', str(Path(fiumd.__file__).parent), 'rev-parse', 'HEAD'],
@@ -762,14 +817,14 @@ if __name__ == "__main__":
     p.add_argument("--run_id", required=True, help="the run is saved in <outdir>/<run_id>")
 
     p.add_argument("--datos_dir", default=str(REPO_ROOT / "datos"))
-    p.add_argument("--outdir", default=str(REPO_ROOT / "results" / "sistemas_multiples"))
+    p.add_argument("--outdir", default=None)
     p.add_argument("--temp", type=float, default=350)
 
     p.add_argument('--save_every', type=int, default=500, help='frames between writes to disk')
     p.add_argument('--resume', action = 'store_true',  help='continue <outdir>/<run_id> from its last checkpoint')
     #SIMULATION PARAMETERS
 
-    p.add_argument("--engine",choices=['fiumd', 'torchmd'],default ='fiumd', help="Select between the two supported engines fiumd or torchmd")
+    p.add_argument("--engine",choices=['fiumd', 'torchmd', 'amaro'],default ='fiumd', help="Select between the two supported engines fiumd or torchmd")
 
     p.add_argument('--steps', type=int, required=True)
     p.add_argument('--stride', type=int, required=True)
@@ -777,15 +832,13 @@ if __name__ == "__main__":
     p.add_argument('--gamma', type=float, default=1.0, help='unit ps**(-1)')
     p.add_argument('--dts', default='', help='dt by species in fs, for example bbl:0.5,lambda:0.5; the rest use --dt')
     p.add_argument('--gammas', default='', help='gamma by species in ps**(-1), for example cln:0.5; the rest use --gamma')
-
-
-
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
 
-    p.add_argument('--nnp', choices=['cln', 'bbl', 'lambda'], required=True, help='species whose checkpoint is used for the whole system')
+    p.add_argument('--nnp', choices=NNP_CHOICES, default=DEFAULT_NNP,   help='checkpoint folder under --datos_dir used for the whole system')
 
 
     args = p.parse_args()
+    set_numerics()
     signal.signal(signal.SIGTERM,stop_on_sigterm)
 
     seed = args.seed 
@@ -799,14 +852,25 @@ if __name__ == "__main__":
     if args.save_every <= 0:
         sys.exit(f'--save_every must be > 0, got {args.save_every}')
 
+    if args.outdir is None:
+        args.outdir = str(REPO_ROOT / "results" / "v0.2" / engine )
+        
+    if engine == 'amaro':
+        args.nnp = 'amaro_v1.0'
+
     run_dir = Path(args.outdir) / args.run_id
+
     if args.resume:
         check_resume(args, run_dir)
 
-
     composition = parse_composition(args.composition)
 
-    commons = load_molecules(composition, datos_dir)
+    if engine == 'amaro':
+        from amaro_common import load_amaro_molecules, load_amaro_model, build_amaro_fiumd
+        amaro_dir = Path(datos_dir) / 'amaro'
+        commons = load_amaro_molecules(composition, amaro_dir)
+    else:
+        commons = load_molecules(composition, datos_dir)
 
     temps = parse_temps(args.temps, composition, args.temp)
 
@@ -819,15 +883,13 @@ if __name__ == "__main__":
 
     if initial_state:
         state = load_state(initial_state, composition, temps, commons)
-    elif engine == 'torchmd':
-        sys.exit('torchmd does not sample its own state: pass --initial_state with the npz from fiumd')
     else:
         state = make_initial_state(commons, composition, temps, seed)
 
     check_initial_temperatures(state['vel_flat'], commons, composition, temps)
     for key in dict.fromkeys(composition):
         pos, _ = molecule_state(state, key)
-        check_bonds(pos, commons[key]['mol'])
+        check_bonds(pos, commons[key]['mol'], bond_range_of(commons[key]))
 
     # The run folder is created after validating, so a failed start does not block the run_id
     if not args.resume:
@@ -836,18 +898,28 @@ if __name__ == "__main__":
     if not initial_state:
         save_state(run_dir / 'initial_state.npz', state)
 
-    nnp_model = load_nnp(args.nnp, commons, datos_dir, args.device, derivative = engine == 'torchmd', dtype=dtype)
 
-    if engine == 'fiumd':
+    if engine == 'amaro':
+        nnp_model = load_amaro_model(amaro_dir, device=args.device, dtype = dtype)
+    else:
+        nnp_model = load_nnp(args.nnp, commons, datos_dir, args.device, derivative = engine == 'torchmd', dtype=dtype)
+
+    if engine in ('fiumd', 'amaro'):
+
         ckpt = load_checkpoint(run_dir, 'checkpoint.npz')
         if ckpt is not None:
             state['pos_flat'] = torch.from_numpy(ckpt['pos'])
             state['vel_flat'] = torch.from_numpy(ckpt['vel'])
 
-        # One value per system: the integrators take tensors of shape (nsystems,)
         dt = torch.tensor([dts[k] for k in composition], dtype=torch.float64)
         gamma = torch.tensor([gammas[k] for k in composition], dtype=torch.float64)
-        eng = build_fiumd(commons, state, gamma, dt, args.device, nnp_model, dtype)
+
+        if engine == 'amaro':
+            pos_list = split_by_system(state['pos_flat'], state['natoms_per_system'])
+            eng = build_amaro_fiumd(commons, composition, pos_list, nnp_model, args.device, dtype, vel_flat=state['vel_flat'], dt=dt, gamma=gamma,
+                                    temps=state['temps_per_system'])
+        else: 
+            eng = build_fiumd(commons, state, gamma, dt, args.device, nnp_model, dtype)
     else:
         engines = {}
         for key in dict.fromkeys(composition):
@@ -864,7 +936,7 @@ if __name__ == "__main__":
 
     torch.manual_seed(seed + 1)   
 
-    if engine == 'fiumd':
+    if engine in  ('fiumd', 'amaro'):
         run_fiumd(eng, state, args.steps, args.stride, run_dir, args.save_every, args.device)
     else:
         run_torchmd(engines, args.steps, args.stride, run_dir, args.save_every, args.device)

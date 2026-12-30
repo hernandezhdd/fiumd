@@ -20,6 +20,16 @@ class WrapperEnsemble(nn.Module):
             self.groups_per_system.append(groups)
             self.nongrouped_per_system.append(nongrouped)
 
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse=recurse)
+        self.groups_per_system = [
+            [fn(g) for g in groups] for groups in self.groups_per_system
+        ]
+        self.nongrouped_per_system = [
+            fn(ng) for ng in self.nongrouped_per_system
+        ]
+        return self
+
     def forward(self, wrapidx_per_system=None):
         """
         Applies center-of-geometry wrapping per system.
@@ -30,6 +40,12 @@ class WrapperEnsemble(nn.Module):
         wrapidx_per_system : list of list[int] or None
             Local atom indices (per system) of centering group (e.g. solute).
         """
+        if wrapidx_per_system is not None and len(wrapidx_per_system) != self.ensemble.nsystems:
+            raise ValueError(
+                f"wrapidx_per_system must have length {self.ensemble.nsystems}, "
+                f"got {len(wrapidx_per_system)}"
+            )
+
         pos = self.ensemble.positions
         box = self.ensemble.box
 
@@ -67,15 +83,16 @@ class WrapperEnsemble(nn.Module):
 
             nongrouped = torch.tensor(
                 [list(g)[0] for g in molgroups if len(g) == 1],
-                device=device
+                device=device,
+                dtype=torch.long,
             )
 
             molgroups = [
-                torch.tensor(list(g), device=device)
+                torch.tensor(sorted(g), device=device, dtype=torch.long)
                 for g in molgroups if len(g) > 1
             ]
         else:
             molgroups = []
-            nongrouped = torch.arange(natoms, device=device)
+            nongrouped = torch.arange(natoms, device=device, dtype=torch.long)
 
         return molgroups, nongrouped

@@ -49,11 +49,11 @@ jobs:
           environment-name: fiumd
           create-args: >-
             python=3.10
+            numpy
             moleculekit
             parmed
             pyyaml
             tqdm
-            pandas
             networkx
             scipy
             pytest

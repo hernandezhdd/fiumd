@@ -33,12 +33,19 @@ To advance two proteins in one batch, prepare one `(molecule, parameters, box)`
 triple per system: a MoleculeKit `Molecule`, its FiuMD `Parameters` and either a
 tensor of three box lengths in Å (periodic) or `None` (non-periodic, e.g. an
 isolated protein). Then concatenate positions and velocities in the
-same system and bead order and build an `Ensemble`. The paper gives a complete
-example. `paper/benchmark/heterogeneous_ensemble.py` builds mixed batches of
-four proteins from the command line.
+same system and bead order and build an `Ensemble`. Complete runnable examples
+are provided in `examples/`:
 
-`examples/two_proteins.py` runs chignolin and Trp-cage in one batch at two
-temperatures (inputs from `paper/datos`, see `paper/datos/README.md`).
+- `examples/two_proteins.py`: chignolin and Trp-cage in one batch at two
+  temperatures with classical priors + TorchMD-Net (inputs from `paper/datos`,
+  see `paper/datos/README.md`).
+- `examples/amaro_noh.py`: NNP-only heavy-atom (`noh`) chignolin and Trp-cage
+  batch with AMARO v1 TensorNet (zero classical pair list).
+
+For canonical (NVT) dynamics, `BAOABLangevinIntegrator` provides symmetric
+BAOAB Langevin integration (alongside `VelocityVerletIntegrator` and
+`LangevinThermostat`). `paper/benchmark/heterogeneous_ensemble.py` builds mixed
+batches of four proteins from the command line.
 
 ## Reproducing the paper
 

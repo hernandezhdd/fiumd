@@ -18,7 +18,7 @@ def load_parmed_parameters(fname):
 
     Examples
     --------
-    >>> prm = loadParameters(join(home(dataDir='thrombin-ligand-amber'), 'structure.prmtop'))
+    >>> prm = load_parmed_parameters('structure.prmtop')
     """
     import parmed
 
@@ -97,10 +97,16 @@ class ParmedForcefield(_ForceFieldBase):
 
     def get_14(self, at1, at2, at3, at4):
         variants = [(at1, at2, at3, at4), (at4, at3, at2, at1)]
+        params = None
         for var in variants:
             if var in self.prm.dihedral_types:
                 params = self.prm.dihedral_types[var][0]
                 break
+
+        if params is None:
+            raise RuntimeError(
+                f"Could not find 1-4 dihedral parameters for ({at1}, {at2}, {at3}, {at4})"
+            )
 
         lj1 = self.prm.atom_types[at1]
         lj4 = self.prm.atom_types[at4]

@@ -6,7 +6,6 @@ from . import forces
 from . import ensembles
 from . import integrator
 from . import parameters
-from . import minimizers
 from . import utils
 from . import wrapper
 
