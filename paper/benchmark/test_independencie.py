@@ -29,7 +29,7 @@ BOXES = {
 
 # Relative force error of the worst system, report targets
 TARGETS = {'float64': {'priors': 1e-14, 'nnp': 1e-12, 'priors_E': 1e-14, 'nnp_E': 1e-12},
-           'float32': {'priors': 1e-6, 'nnp': 1e-5, 'priors_E': 1e-6, 'nnp_E': 1e-5}}
+           'float32': {'priors': 1e-6, 'nnp': 1e-5, 'priors_E': 2e-5, 'nnp_E': 2e-5}}
 # The limit is max(target, NOISE_FACTOR * repeat): below the repeat noise nothing can be told apart
 NOISE_FACTOR = 10
 

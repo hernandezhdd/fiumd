@@ -428,8 +428,15 @@ def build_torchmd (common, pos, vel, temp,gamma, dt, device, nnp_model, dtype, b
     nreplicas = pos.shape[2]
 
     ff = torchmd.forcefields.forcefield.ForceField.create(mol, common['forcefield'])
-    parameters = torchmd.parameters.Parameters(ff, mol, precision = dtype, device = device)
 
+    #TorchMD builds its tensors in the default dtype: float32 would truncate the priors
+    prev_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+
+    try:
+        parameters = torchmd.parameters.Parameters(ff, mol, precision = dtype, device = device)
+    finally:
+        torch.set_default_dtype(prev_dtype)
      # External expects (nreplicas, natoms)
     
     external = None 
