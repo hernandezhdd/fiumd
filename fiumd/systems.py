@@ -16,6 +16,7 @@ class System(nn.Module):
                  box,
                  cutoff: Optional[float] = None,
                  exclusions=1,
+                 cutoff_mode: str = "hard",
                 ):
         """
         Parameters
@@ -41,6 +42,11 @@ class System(nn.Module):
               2 = up to 1-3 pairs, 3 = up to 1-4 pairs, ...).
             - array-like / Tensor of shape (n_excl, 2): explicit local atom index
               pairs to exclude.
+        cutoff_mode : {'hard', 'shift', 'force_shift'}, optional
+            Cutoff truncation mode for ``RepulsionCGForce`` when ``cutoff`` is set
+            (default: ``'hard'``). ``'shift'`` applies a C^0 potential shift;
+            ``'force_shift'`` applies a C^1 shifted-force potential so both energy
+            and force vanish smoothly at ``r == cutoff``. Ignored when ``cutoff=None``.
         """
         super().__init__()
 
@@ -85,11 +91,17 @@ class System(nn.Module):
         else:
             force_terms = list(dict.fromkeys(force_terms))
 
+        if not isinstance(cutoff_mode, str) or cutoff_mode not in fiumd.forces.VALID_CUTOFF_MODES:
+            raise ValueError(
+                f"cutoff_mode must be one of {fiumd.forces.VALID_CUTOFF_MODES}, got {cutoff_mode!r}"
+            )
+
         self.molecule = molecule
         self.box = nn.parameter.Buffer(box)               # (3,)
         self.force_terms = force_terms  # per-interaction type
         self.params = params
         self.cutoff = cutoff
+        self.cutoff_mode = cutoff_mode
         self.natoms = len(params.masses)
         self.exclusions = self._validate_exclusions(exclusions)
         self.params_by_force = self._build_force_params()

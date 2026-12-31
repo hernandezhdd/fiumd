@@ -276,6 +276,9 @@ class BondForce(Force):
         fiumd.utils.methods_info(self)
 
 
+VALID_CUTOFF_MODES = ("hard", "shift", "force_shift")
+
+
 class RepulsionCGForce(Force):
     uses_pair_list = True
 
@@ -286,20 +289,46 @@ class RepulsionCGForce(Force):
                  term_to_param_idx: torch.Tensor,
                  atom_types: torch.Tensor,
                  kwarg_params: dict[str, torch.Tensor],
-                 scale=1.0):
+                 scale=1.0,
+                 cutoff_mode: str | None = None):
         """
-        Repulsion force using a coarse-grained repulsion model.
+        Repulsion force using a coarse-grained ``r^-6`` repulsion model.
 
-        Parameters:
-        - term_to_pair (Tensor): Maps the relevant repulsion pair indices to the global pair list.
-        - global_atom_idx (Tensor): Atom index pairs (N, 2).
-        - term_to_system (Tensor): Maps global pair to system index.
-        - atom_types (Tensor): Atom type for each atom (int tensor of shape (n_atoms,)).
-        - kwarg_params (dict): Contains precomputed per-pair 'coef' tensor of shape (npairs,),
-                               and optionally a per-pair 'cutoff' tensor of shape (npairs,).
-        - scale (float): Scaling factor for energy/force.
+        Parameters
+        ----------
+        term_to_pair : torch.Tensor
+            Maps the relevant repulsion pair indices to the global pair list.
+        global_atom_idx : torch.Tensor
+            Atom index pairs of shape ``(npairs, 2)``.
+        term_to_system : torch.Tensor
+            Maps each pair to its system index.
+        term_to_param_idx : torch.Tensor or None
+            Unused (``None``).
+        atom_types : torch.Tensor
+            Atom type index for each atom, shape ``(total_atoms,)``.
+        kwarg_params : dict
+            Contains precomputed per-pair ``'coef'`` tensor of shape ``(npairs,)``,
+            and optionally ``'cutoff'`` (scalar or ``(npairs,)`` tensor) and
+            ``'cutoff_mode'`` (``'hard'``, ``'shift'``, or ``'force_shift'``).
+        scale : float, optional
+            Positive scaling divisor for energy/force (default: ``1.0``).
+        cutoff_mode : {'hard', 'shift', 'force_shift'} or None, optional
+            Truncation mode when a cutoff is active. If ``None``, read from
+            ``kwarg_params.get('cutoff_mode', 'hard')``.
+            - ``'hard'``: abrupt truncation at ``r_c`` (default, legacy behavior).
+            - ``'shift'``: C^0 potential shift ``(B/s)(r^-6 - r_c^-6)`` for ``r <= r_c``.
+            - ``'force_shift'``: C^1 shifted-force potential
+              ``(B/s)(r^-6 - r_c^-6 + 6 r_c^-7 (r - r_c))`` for ``r <= r_c``.
         """
         super().__init__("RepulsionCG")
+
+        if cutoff_mode is None:
+            cutoff_mode = kwarg_params.get("cutoff_mode", "hard")
+        if not isinstance(cutoff_mode, str) or cutoff_mode not in VALID_CUTOFF_MODES:
+            raise ValueError(
+                f"cutoff_mode must be one of {VALID_CUTOFF_MODES}, got {cutoff_mode!r}"
+            )
+        self.cutoff_mode = cutoff_mode
 
         # Persistent buffers
         self.term_to_pair = nn.parameter.Buffer(term_to_pair, persistent=True)
@@ -372,6 +401,62 @@ class RepulsionCGForce(Force):
             self.cutoff = None
             self.cutoff_mask = None
 
+        self._update_cutoff_shift_buffers()
+
+    def _update_cutoff_shift_buffers(self):
+        """Precompute cutoff shift terms (handling +inf entries in mixed-cutoff batches)."""
+        if self.cutoff is None or self.cutoff_mode == "hard":
+            self._rc_inv6 = None
+            self._rc_inv7 = None
+            self._rc_finite_cutoff = None
+            return
+        if isinstance(self.cutoff, torch.Tensor):
+            if self.cutoff.device.type == "meta":
+                return
+            finite = torch.isfinite(self.cutoff)
+            rc_safe = torch.where(finite, self.cutoff, torch.ones_like(self.cutoff))
+            rc_inv = torch.where(finite, rc_safe.reciprocal(), torch.zeros_like(self.cutoff))
+            rc_inv6 = rc_inv.pow(6)
+            if "_rc_inv6" not in self._buffers:
+                self.register_buffer("_rc_inv6", rc_inv6, persistent=False)
+            else:
+                self._rc_inv6.copy_(rc_inv6)
+            if self.cutoff_mode == "force_shift":
+                rc_inv7 = rc_inv6 * rc_inv
+                rc_fin = torch.where(finite, self.cutoff, torch.zeros_like(self.cutoff))
+                if "_rc_inv7" not in self._buffers:
+                    self.register_buffer("_rc_inv7", rc_inv7, persistent=False)
+                    self.register_buffer("_rc_finite_cutoff", rc_fin, persistent=False)
+                else:
+                    self._rc_inv7.copy_(rc_inv7)
+                    self._rc_finite_cutoff.copy_(rc_fin)
+            else:
+                self._rc_inv7 = None
+                self._rc_finite_cutoff = None
+        else:
+            if math.isfinite(self.cutoff):
+                rc_inv = 1.0 / self.cutoff
+                self._rc_inv6 = rc_inv ** 6
+                if self.cutoff_mode == "force_shift":
+                    self._rc_inv7 = self._rc_inv6 * rc_inv
+                    self._rc_finite_cutoff = self.cutoff
+                else:
+                    self._rc_inv7 = None
+                    self._rc_finite_cutoff = None
+            else:
+                self._rc_inv6 = 0.0
+                if self.cutoff_mode == "force_shift":
+                    self._rc_inv7 = 0.0
+                    self._rc_finite_cutoff = 0.0
+                else:
+                    self._rc_inv7 = None
+                    self._rc_finite_cutoff = None
+
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse=recurse)
+        self._update_cutoff_shift_buffers()
+        return self
+
     @classmethod
     def build_params(cls,
                      system: fiumd.systems.System,
@@ -380,7 +465,7 @@ class RepulsionCGForce(Force):
         Parameters
         ----------
         system : fiumd.systems.System
-    
+
         Returns
         -------
         nonbonded_params : dict[str, torch.Tensor]
@@ -391,18 +476,38 @@ class RepulsionCGForce(Force):
 
         _, kwarg_params['B'] = system.params.get_AB()
         kwarg_params['cutoff'] = getattr(system, 'cutoff', None)
-    
+        kwarg_params['cutoff_mode'] = getattr(system, 'cutoff_mode', 'hard')
+
         return kwarg_params
 
     @classmethod
     def prepare_kwarg_params(cls, ensemble, force_name: str, *, exclude_keys=()) -> dict:
-        excluded = set(exclude_keys) | {"B"}
+        excluded = set(exclude_keys) | {"B", "cutoff_mode"}
         kwarg_params = super().prepare_kwarg_params(
             ensemble, force_name, exclude_keys=excluded
         )
         kwarg_params["coef"] = ensemble.lookup_pair_matrix(force_name, "B")
+        force_systems = [s for s in ensemble.systems if force_name in s.params_by_force]
+        active_modes = {
+            s.params_by_force[force_name].get("cutoff_mode", getattr(s, "cutoff_mode", "hard"))
+            for s in force_systems
+            if s.params_by_force[force_name].get("cutoff", getattr(s, "cutoff", None)) is not None
+        }
+        if len(active_modes) > 1:
+            raise ValueError(
+                f"{force_name}: all systems with a finite cutoff must share the same "
+                f"cutoff_mode, got {sorted(active_modes)}."
+            )
+        if len(active_modes) == 1:
+            kwarg_params["cutoff_mode"] = next(iter(active_modes))
+        else:
+            all_modes = {
+                s.params_by_force[force_name].get("cutoff_mode", getattr(s, "cutoff_mode", "hard"))
+                for s in force_systems
+            }
+            kwarg_params["cutoff_mode"] = next(iter(all_modes)) if len(all_modes) == 1 else "hard"
         return kwarg_params
-    
+
     def forward(self, ensemble, inplace=True):
         """
         Compute repulsion CG potentials and forces.
@@ -416,19 +521,45 @@ class RepulsionCGForce(Force):
         - Tuple (energy, forces) if inplace=False
         """
         with torch.inference_mode():
-            self.rinv1.copy_(ensemble.pairs_distances[self.term_to_pair])  # (npairs,)
+            dist = ensemble.pairs_distances[self.term_to_pair]             # (npairs,)
+            self.rinv1.copy_(dist)
             if self.cutoff is not None:
                 torch.gt(self.rinv1, self.cutoff, out=self.cutoff_mask)    # True where dist > cutoff
             self.rinv1.reciprocal_()                                       # 1/r
             if self.cutoff is not None:
                 self.rinv1.masked_fill_(self.cutoff_mask, 0.0)             # 0 where dist > cutoff
-            self.rinv6.copy_(self.rinv1).pow_(6)                           # 1/r^6
-    
-            self.pot.copy_(self.coef).mul_(self.rinv6).div_(self.scale)   # V_CG = B * (1/r)^6 / scale
-    
-            # F = -6 * B / r^7 / scale = -6 * V_CG / r * unitvec
-            self.forces.copy_(ensemble.pairs_unitvec[self.term_to_pair])
-            self.forces.mul_(-6).mul_(self.pot.unsqueeze(-1)).mul_(self.rinv1.unsqueeze(-1))
+            self.rinv6.copy_(self.rinv1).pow_(6)                           # 1/r^6 (0 where dist > cutoff)
+
+            if self.cutoff is None or self.cutoff_mode == "hard":
+                self.pot.copy_(self.coef).mul_(self.rinv6).div_(self.scale)   # V = (B/s) * r^-6
+                # dV/dr = -6 * (B/s) * r^-7 = -6 * V / r
+                self.forces.copy_(ensemble.pairs_unitvec[self.term_to_pair])
+                self.forces.mul_(-6).mul_(self.pot.unsqueeze(-1)).mul_(self.rinv1.unsqueeze(-1))
+            elif self.cutoff_mode == "shift":
+                # Force is identical to hard cutoff; potential is shifted by -(B/s) * rc^-6 for r <= rc
+                self.pot.copy_(self.coef).mul_(self.rinv6).div_(self.scale)
+                self.forces.copy_(ensemble.pairs_unitvec[self.term_to_pair])
+                self.forces.mul_(-6).mul_(self.pot.unsqueeze(-1)).mul_(self.rinv1.unsqueeze(-1))
+                self.rinv6.sub_(self._rc_inv6)
+                self.rinv6.masked_fill_(self.cutoff_mask, 0.0)
+                self.pot.copy_(self.coef).mul_(self.rinv6).div_(self.scale)
+            else:
+                # force_shift (C^1):
+                #   V(r)    = (B/s) * ((r^-6 - rc^-6) + 6 * rc^-7 * (r - rc))  for r <= rc
+                #   dV/dr   = -6 * (B/s) * (r^-7 - rc^-7)                       for r <= rc
+                self.pot.copy_(self.rinv6).mul_(self.rinv1)                    # r^-7
+                self.pot.sub_(self._rc_inv7)                                   # r^-7 - rc^-7
+                self.pot.masked_fill_(self.cutoff_mask, 0.0)
+                self.pot.mul_(self.coef).mul_(-6.0 / self.scale)               # dV/dr
+                self.forces.copy_(ensemble.pairs_unitvec[self.term_to_pair])
+                self.forces.mul_(self.pot.unsqueeze(-1))
+
+                self.rinv6.sub_(self._rc_inv6)                                 # r^-6 - rc^-6
+                self.rinv1.copy_(dist).sub_(self._rc_finite_cutoff)            # r - rc (0 if rc=inf)
+                self.rinv1.mul_(self._rc_inv7).mul_(6.0)                       # 6 * rc^-7 * (r - rc)
+                self.rinv6.add_(self.rinv1)
+                self.rinv6.masked_fill_(self.cutoff_mask, 0.0)
+                self.pot.copy_(self.coef).mul_(self.rinv6).div_(self.scale)
 
         if inplace:
             ensemble.energy.index_add_(0, self.term_to_system, self.pot)

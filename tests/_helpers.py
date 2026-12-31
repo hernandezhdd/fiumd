@@ -68,19 +68,19 @@ def molecule_from_bonds(bonds, types):
 
 
 def system_from_molecule(mol, force_terms, param_terms=ALL_PARAM_TERMS, side=60.0, cutoff=None,
-                         exclusions=1):
+                         exclusions=1, cutoff_mode="hard"):
     """side=None gives a non-periodic system."""
     params = Parameters(FakeFF(), mol, param_terms, precision=DTYPE)
     box = None if side is None else torch.full((3,), side, dtype=DTYPE)
     return System(molecule=mol, force_terms=force_terms, params=params, box=box, cutoff=cutoff,
-                  exclusions=exclusions)
+                  exclusions=exclusions, cutoff_mode=cutoff_mode)
 
 
-def make_system(n, seed, force_terms, cutoff=None, side=60.0, exclusions=1):
+def make_system(n, seed, force_terms, cutoff=None, side=60.0, exclusions=1, cutoff_mode="hard"):
     """Return (System, positions) for a linear chain."""
     mol, xyz = chain(n, seed)
     return system_from_molecule(mol, force_terms, side=side, cutoff=cutoff,
-                                exclusions=exclusions), xyz
+                                exclusions=exclusions, cutoff_mode=cutoff_mode), xyz
 
 
 def build_ensemble(systems_and_positions, device="cpu"):
