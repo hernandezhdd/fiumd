@@ -5,6 +5,31 @@ import torch.nn as nn
 import fiumd.forces
 import fiumd.utils
 
+
+class NonFiniteStateError(RuntimeError):
+    """
+    Raised by ``Ensemble.check_finite()`` when one or more systems contain
+    ``NaN`` or ``inf`` values in positions, velocities, forces, or energy.
+
+    Attributes
+    ----------
+    system_indices : list[int]
+        Sorted indices of systems with non-finite state.
+    fields : dict[int, list[str]]
+        Mapping from each offending system index to the non-finite field names
+        (subset of ``("positions", "velocities", "forces", "energy")``).
+    """
+
+    def __init__(self, system_indices: list[int], fields: dict[int, list[str]]):
+        self.system_indices = sorted(int(i) for i in system_indices)
+        self.fields = {int(k): list(v) for k, v in fields.items()}
+        details = ", ".join(
+            f"system {idx} ({', '.join(self.fields[idx])})"
+            for idx in self.system_indices
+        )
+        super().__init__(f"Non-finite ensemble state detected in {details}.")
+
+
 class Ensemble(nn.Module):    
     """
     Batched molecular dynamics ensemble for simulating multiple molecular systems in parallel.
@@ -100,6 +125,10 @@ class Ensemble(nn.Module):
         Reduce a global tensor per system (e.g., torch.mean over atoms).
     compute_forces(inplace=True)
         Compute all force contributions and update energy/forces.
+    nonfinite_systems()
+        Return sorted indices of systems with NaN/inf in positions, velocities, forces, or energy.
+    check_finite()
+        Raise NonFiniteStateError if any system has NaN/inf state (for graceful shutdown).
     attrs_info() / methods_info()
         Print internal attributes (shapes, dtypes, devices) or public methods for quick inspection.
 
@@ -767,6 +796,70 @@ class Ensemble(nn.Module):
         ]
         return torch.stack(result, dim=0)
         
+
+    def _nonfinite_fields(self) -> dict[int, list[str]]:
+        """
+        Return ``{sys_idx: [field_names...]}`` for every system with ``NaN``/``inf``
+        in ``positions``, ``velocities``, ``forces``, or ``energy`` (empty dict when
+        all tensors are finite).
+        """
+        # Single combined finite check on the healthy fast path (one device sync).
+        all_ok = (
+            torch.isfinite(self.positions).all()
+            & torch.isfinite(self.velocities).all()
+            & torch.isfinite(self.forces).all()
+            & torch.isfinite(self.energy).all()
+        )
+        if bool(all_ok):
+            return {}
+
+        fields_by_sys: dict[int, list[str]] = {}
+        for name, tensor in (
+            ("positions", self.positions),
+            ("velocities", self.velocities),
+            ("forces", self.forces),
+        ):
+            bad_atoms = ~torch.isfinite(tensor).all(dim=-1)
+            if bool(bad_atoms.any()):
+                bad_sys = torch.unique(self.atom_to_system[bad_atoms]).tolist()
+                for idx in bad_sys:
+                    fields_by_sys.setdefault(int(idx), []).append(name)
+
+        bad_energy = ~torch.isfinite(self.energy)
+        if bool(bad_energy.any()):
+            for idx in torch.nonzero(bad_energy, as_tuple=True)[0].tolist():
+                fields_by_sys.setdefault(int(idx), []).append("energy")
+
+        return {idx: fields_by_sys[idx] for idx in sorted(fields_by_sys)}
+
+    def nonfinite_systems(self) -> list[int]:
+        """
+        Return sorted indices of systems with non-finite (``NaN`` or ``inf``)
+        values in ``positions``, ``velocities``, ``forces``, or ``energy``.
+
+        Uses a single combined finite check on the fast path so periodic checks
+        inside an MD loop incur minimal overhead.
+        """
+        return list(self._nonfinite_fields().keys())
+
+    def check_finite(self) -> None:
+        """
+        Verify that ``positions``, ``velocities``, ``forces``, and ``energy``
+        are finite for every system; otherwise raise :class:`NonFiniteStateError`.
+
+        Designed for graceful MD shutdown::
+
+            try:
+                for step in range(n_steps):
+                    integrator()
+                    if step % 100 == 0:
+                        ensemble.check_finite()
+            except NonFiniteStateError as exc:
+                save_checkpoint(ensemble, bad_systems=exc.system_indices)
+        """
+        bad = self._nonfinite_fields()
+        if bad:
+            raise NonFiniteStateError(list(bad.keys()), bad)
 
     def attrs_info(self):
         fiumd.utils.attrs_info(self)
