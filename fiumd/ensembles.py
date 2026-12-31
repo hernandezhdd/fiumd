@@ -83,6 +83,8 @@ class Ensemble(nn.Module):
         Center of mass for each system, shape (nsystems, 3).
     centers_of_geom : torch.Tensor
         Center of geometry for each system, shape (nsystems, 3).
+    nnp_model : nn.Module or Force or None
+        The NNP model or prebuilt NNP ``Force`` attached to this ensemble, if any.
 
     Methods:
     --------
@@ -121,7 +123,8 @@ class Ensemble(nn.Module):
         self.systems = systems
         self.nsystems = len(systems)
         self.cutoffs = [getattr(s, "cutoff", None) for s in systems]
-        self.nnp_model = nnp_model
+        self._nnp_force_idx = None
+        self._nnp_wrapped = False
         self.nnp_embeddings = nnp_embeddings
         self.nnp_charges = nnp_charges
         self.nnp_spins = nnp_spins
@@ -218,7 +221,7 @@ class Ensemble(nn.Module):
             persistent=False,
         )
 
-        self.force_modules = nn.ModuleList(self._build_force_terms())
+        self.force_modules = nn.ModuleList(self._build_force_terms(nnp_model))
         self._check_cutoffs_vs_box()
 
     def _apply(self, fn, recurse=True):
@@ -311,6 +314,20 @@ class Ensemble(nn.Module):
                 f"molecule.",
                 stacklevel=3,
             )
+
+    @property
+    def nnp_model(self):
+        """
+        The NNP model or prebuilt NNP ``Force`` attached to this ensemble, or ``None``.
+
+        Exposed as a read-only property backed by ``force_modules`` so the NNP is
+        registered only once as a PyTorch submodule (avoiding duplicate entries in
+        ``state_dict()`` and duplicate ``_apply()`` traversals).
+        """
+        if self._nnp_force_idx is None:
+            return None
+        force_module = self.force_modules[self._nnp_force_idx]
+        return force_module.model if self._nnp_wrapped else force_module
 
     @property
     def centers_of_geom(self):
@@ -477,8 +494,10 @@ class Ensemble(nn.Module):
             dtype=self.dtype,
         )
 
-    def _build_force_terms(self):
+    def _build_force_terms(self, nnp_model=None):
         force_modules_list = []
+        self._nnp_force_idx = None
+        self._nnp_wrapped = False
 
         for force_name in self._force_terms:
             force_cls = fiumd.forces.Force.registry[force_name]
@@ -497,21 +516,23 @@ class Ensemble(nn.Module):
 
             force_modules_list.append(force_module)
 
-        if self.nnp_model is None:
+        if nnp_model is None:
             if self.nnp_charges is not None or self.nnp_spins is not None:
                 raise ValueError(
                     "nnp_charges/nnp_spins require nnp_model to be set to a TorchMD-Net model."
                 )
-        elif isinstance(self.nnp_model, fiumd.forces.Force):
+        elif isinstance(nnp_model, fiumd.forces.Force):
             if self.nnp_charges is not None or self.nnp_spins is not None:
                 raise ValueError(
                     "nnp_charges/nnp_spins apply only when nnp_model is a TorchMD-Net model; "
                     "for a prebuilt Force, pass them to TorchMDNetForce(charges=, spins=)."
                 )
 
-            force_module = self.nnp_model
+            force_module = nnp_model
             if isinstance(force_module, fiumd.forces.ExternalNNPForce):
                 force_module._bind(device=self.device, dtype=self.dtype)
+            self._nnp_force_idx = len(force_modules_list)
+            self._nnp_wrapped = False
             force_modules_list.append(force_module)
         else:
             if self.nnp_embeddings is None:
@@ -521,7 +542,7 @@ class Ensemble(nn.Module):
                     "fiumd.forces.ExternalNNPForce(model)."
                 )
             force_module = fiumd.forces.TorchMDNetForce(
-                model=self.nnp_model,
+                model=nnp_model,
                 embeddings=self.nnp_embeddings,
                 batch=self.atom_to_system,
                 dtype=self.dtype,
@@ -530,6 +551,8 @@ class Ensemble(nn.Module):
                 charges=self.nnp_charges,
                 spins=self.nnp_spins,
             )
+            self._nnp_force_idx = len(force_modules_list)
+            self._nnp_wrapped = True
             force_modules_list.append(force_module)
 
         return force_modules_list

@@ -395,7 +395,7 @@ def test_validation_and_edge_cases_across_api():
     _expect_value_error(lambda: Ensemble([]), "at least one System")
 
     # 2. System.cutoff and ExternalNNPForce.cutoff reject NaN, inf, and bool
-    mol, xyz = chain(5, 20)
+    mol, _ = chain(5, 20)
     params = Parameters(None, mol, terms=[], precision=torch.float64)
     for bad_cut in (float("nan"), float("inf"), float("-inf"), 0.0, -2.0):
         _expect_value_error(

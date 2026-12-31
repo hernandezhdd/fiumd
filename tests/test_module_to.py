@@ -354,7 +354,7 @@ def test_python_list_inputs_preserve_float64_and_apply_refreshes_pair_geometry()
 
     side_val = 35.12345678901234
     q_val = 1.123456789012345
-    mol, xyz = chain(6, 9)
+    mol, _ = chain(6, 9)
     params = Parameters(FakeFF(), mol, ["Bonds", "RepulsionCG"], precision=torch.float64)
     sys_obj = System(molecule=mol, force_terms=["BondForce", "RepulsionCGForce"],
                      params=params, box=[side_val, side_val, side_val], cutoff=10.0)
@@ -387,6 +387,46 @@ def test_python_list_inputs_preserve_float64_and_apply_refreshes_pair_geometry()
         assert params.nonbonded_params["idx"].device.type == "cuda"
         params.to_("cpu")
         assert params.nonbonded_params["idx"].device.type == "cpu"
+
+
+def test_ensemble_nnp_model_registered_once_without_state_dict_duplication():
+    """Ensemble.nnp_model returns the original object while registering NNP weights only once."""
+    # 1. No NNP
+    ens_none = _make_mixed_ensemble(dtype=torch.float32, nnp_kind=None)
+    assert ens_none.nnp_model is None
+    assert not any(k.startswith("nnp_model") for k in ens_none.state_dict())
+
+    # 2. Raw TorchMD-Net model wrapped in TorchMDNetForce
+    ens_tmd = _make_mixed_ensemble(dtype=torch.float32, nnp_kind="torchmdnet")
+    assert isinstance(ens_tmd.nnp_model, _MockTorchMDNet)
+    assert ens_tmd.nnp_model is ens_tmd.force_modules[-1].model
+    sd_tmd = ens_tmd.state_dict()
+    assert not any(k.startswith("nnp_model") for k in sd_tmd), list(sd_tmd.keys())
+    weight_keys = [k for k in sd_tmd if k.endswith(".weight")]
+    assert len(weight_keys) == 1 and weight_keys[0].startswith("force_modules."), weight_keys
+    assert "nnp_model" not in dict(ens_tmd.named_children())
+
+    # Verify _apply() traverses the NNP model exactly once on .double()
+    apply_calls = []
+    orig_apply = ens_tmd.nnp_model._apply
+
+    def counted_apply(fn, recurse=True):
+        apply_calls.append(1)
+        return orig_apply(fn, recurse=recurse)
+
+    ens_tmd.nnp_model._apply = counted_apply
+    ens_tmd.double()
+    assert len(apply_calls) == 1, f"expected 1 _apply call, got {len(apply_calls)}"
+
+    # 3. Prebuilt ExternalNNPForce(nn.Module)
+    ens_ext = _make_mixed_ensemble(dtype=torch.float32, nnp_kind="external_module")
+    assert isinstance(ens_ext.nnp_model, ExternalNNPForce)
+    assert ens_ext.nnp_model is ens_ext.force_modules[-1]
+    sd_ext = ens_ext.state_dict()
+    assert not any(k.startswith("nnp_model") for k in sd_ext), list(sd_ext.keys())
+    scale_keys = [k for k in sd_ext if k.endswith(".scale")]
+    assert len(scale_keys) == 1 and scale_keys[0].startswith("force_modules."), scale_keys
+    assert "nnp_model" not in dict(ens_ext.named_children())
 
 
 if __name__ == "__main__":
