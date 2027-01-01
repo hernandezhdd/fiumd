@@ -224,7 +224,7 @@ if __name__ == '__main__':
     p.add_argument('--precision', choices=list(PRECISIONS), default='float32')
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--datos_dir', default=str(REPO_ROOT / 'datos'))
-    p.add_argument('--outdir', default=str(REPO_ROOT / 'results' / 'v0.2' / 'b1'))
+    p.add_argument('--outdir', default=str(REPO_ROOT / 'results' / 'v0.2' / 'batch_timing'))
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     p.add_argument('--check', action='store_true', help='M = 4, 10 pasos de cada modo, y sale')
 
@@ -275,4 +275,4 @@ if __name__ == '__main__':
                 torch.cuda.empty_cache()
 
         # Después de cada M: torchmd_seq con M = 512 tarda
-        pd.DataFrame(rows).to_csv(outdir / 'b1.csv', index=False)
+        pd.DataFrame(rows).to_csv(outdir / 'timing.csv', index=False)

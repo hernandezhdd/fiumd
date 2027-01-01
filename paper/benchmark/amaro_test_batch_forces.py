@@ -1,6 +1,6 @@
 """Force & energy independence test for AMARO v1 (TensorNet) inside FiuMD.
 
-Mirrors paper/benchmark/test_independencie.py (Fig. 3), adapted for NNP-only
+Mirrors paper/benchmark/test_batch_forces.py (Fig. 3), adapted for NNP-only
 all-heavy-atom ("noh") AMARO v1 simulations (force_terms=[], box=None by
 default, zero classical pairs), and evaluated in both float64 and float32.
 

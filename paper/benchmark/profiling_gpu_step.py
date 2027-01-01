@@ -1,10 +1,10 @@
 '''
-Where the time of one FiuMD step goes, for the mixed batches of the B1 benchmark.
+Where the time of one FiuMD step goes, for the mixed batches of bench_batch_timing.py.
 
-bench_heterogeneous_ensemble.py measures how long a step takes; this script splits it.
+bench_batch_timing.py measures how long a step takes; this script splits it.
 For every (system set, M, config):
 
-  1. ms/step without the profiler, timed as in B1. The profiler inflates the CPU
+  1. ms/step without the profiler, timed as in bench_batch_timing.py. The profiler inflates the CPU
      time, so this is the reference number.
   2. GPU busy time per step: sum of the kernel durations.
   3. overhead = (1) - (2): time the GPU waits for Python and for kernel launches.
@@ -23,7 +23,7 @@ A kernel belongs to the region that was open when the CPU launched it. The nesti
 reported by the profiler is not used: torch.autograd.grad runs the backward pass in
 another thread, outside the region that called it.
 
-System sets, same states as in B1 for a given M and seed:
+System sets, same states as in bench_batch_timing.py for a given M and seed:
   het                     M systems, M/4 of each protein
   cln, trp, bbl, lambda   the M/4 replicas of that protein alone
 
@@ -55,7 +55,7 @@ from torch.profiler import ProfilerActivity, profile, record_function, schedule
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from heterogeneous_ensemble import REPO_ROOT, PRECISIONS, NNP_CHOICES, DEFAULT_NNP, load_molecules, load_nnp, nnp_info, set_numerics, runtime_info
-from bench_heterogeneous_ensemble import (SPECIES, DT, GAMMA, TEMP, het_composition, initial_state, species_state,
+from bench_batch_timing import (SPECIES, DT, GAMMA, TEMP, het_composition, initial_state, species_state,
                                           fiumd_engine, time_full_steps)
 
 STEP = 'step'
@@ -276,7 +276,7 @@ if __name__ == '__main__':
 
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--systems', nargs='+', choices=['het'] + SPECIES, default=['het'])
-    p.add_argument('--M', type=int, nargs='+', default=[4, 32, 128, 512], help='systems of the mixed batch, as in B1')
+    p.add_argument('--M', type=int, nargs='+', default=[4, 32, 128, 512], help='systems of the mixed batch, as in bench_batch_timing.py')
     p.add_argument('--config', choices=['priors', 'nnp', 'both'], default='both',
                    help='priors only, priors + NNP, or one after the other')
     p.add_argument('--nsteps', type=int, default=100, help='steps per timing block, without the profiler')

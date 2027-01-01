@@ -1,6 +1,6 @@
 """Deterministic NVE trajectory & energy-conservation validation for AMARO v1 in FiuMD.
 
-Mirrors paper/benchmark/test_multiple_systems.py (Fig. 4) for NNP-only
+Mirrors paper/benchmark/test_batch_trajectories.py (Fig. 4) for NNP-only
 all-heavy-atom ("noh") AMARO v1 simulations (force_terms=[], box=None by
 default, zero classical pairs), and additionally records total energy
 conservation ΔE(t) per system.

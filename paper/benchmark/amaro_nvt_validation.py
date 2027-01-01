@@ -1,6 +1,6 @@
 """Per-system NVT thermostat & structural-observable validation for AMARO v1 in FiuMD.
 
-Mirrors paper/benchmark/run_ladder_fiumd.sh + fig_a3_paper.py (Figs. 5-6)
+Mirrors paper/benchmark/run_temperature_ladder.sh + fig_temperature_ladder.py (Figs. 5-6)
 for NNP-only all-heavy-atom ("noh") AMARO v1 simulations (force_terms=[],
 box=None, zero classical pairs), and additionally compares structural
 observables (mass-weighted radius of gyration Rg and Kabsch-aligned heavy-atom

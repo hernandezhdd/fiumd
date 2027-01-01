@@ -1,13 +1,13 @@
 '''
-Paper figures of task B1 (one heterogeneous FiuMD batch vs the four proteins one after another),
+Paper figures of the batch timing (one heterogeneous FiuMD batch vs the four proteins one after another),
 one figure per file.
 
-  b1_step_time    wall time per step against the ensemble size M
-  b1_speedup      speedup of the heterogeneous batch over each sequential baseline
-  b1_throughput   aggregate throughput, summed over the M systems
-  b1_memory       peak GPU memory
+  timing_step_time    wall time per step against the ensemble size M
+  timing_speedup      speedup of the heterogeneous batch over each sequential baseline
+  timing_throughput   aggregate throughput, summed over the M systems
+  timing_memory       peak GPU memory
 
-Reads b1.csv and config.json written by bench_heterogeneous_ensemble.py.
+Reads timing.csv and config.json written by bench_batch_timing.py.
 '''
 import argparse
 import csv
@@ -17,8 +17,8 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 
-# Same style as the A2 figures
-from fig_a2_paper import MM, TEXT, WIDTH, axes_style, save
+# Same style as the batch agreement figures
+from fig_batch_agreement import MM, TEXT, WIDTH, axes_style, save
 
 # Fixed order: label, colour, marker
 MODES = {'het':         ('FiuMD, one heterogeneous batch', '#2a78d6', 'o'),
@@ -29,7 +29,7 @@ HEIGHT = 75 * MM
 
 def totals(csv_path):
     '''
-    b1.csv -> M (nM,), {column: {mode: (nM,)}} of the rows of the whole workload
+    timing.csv -> M (nM,), {column: {mode: (nM,)}} of the rows of the whole workload
     '''
     with open(csv_path) as f:
         rows = [r for r in csv.DictReader(f) if r['species'] == 'total']
@@ -67,7 +67,7 @@ def plot_step_time(M, t, outdir):
     ax.set_yscale('log')
     ax.set_ylabel('Time per step (ms)')
     ax.legend(loc='upper left')
-    save(fig, outdir, 'b1_step_time')
+    save(fig, outdir, 'timing_step_time')
 
 
 def plot_speedup(M, t, outdir):
@@ -87,7 +87,7 @@ def plot_speedup(M, t, outdir):
     ax.set_ylabel(r'Speedup  $t_{sequential}\,/\,t_{heterogeneous}$')
     handles, labels = ax.get_legend_handles_labels()
     ax.legend(handles, [f'over {l}' for l in labels], loc='upper left')
-    save(fig, outdir, 'b1_speedup')
+    save(fig, outdir, 'timing_speedup')
 
 
 def plot_throughput(M, t, dt_fs, outdir):
@@ -98,7 +98,7 @@ def plot_throughput(M, t, dt_fs, outdir):
     ax.set_yscale('log')
     ax.set_ylabel('Aggregate throughput (ns/day)')
     ax.legend(loc='upper left')
-    save(fig, outdir, 'b1_throughput')
+    save(fig, outdir, 'timing_throughput')
 
 
 def plot_memory(M, t, outdir):
@@ -108,20 +108,20 @@ def plot_memory(M, t, outdir):
     ax.set_yscale('log')
     ax.set_ylabel('Peak GPU memory (GiB)')
     ax.legend(loc='upper left')
-    save(fig, outdir, 'b1_memory')
+    save(fig, outdir, 'timing_memory')
 
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--b1', default='results/v0.2/b1', help='folder with b1.csv and config.json')
-    p.add_argument('--outdir', default='results/v0.2/b1/figures')
+    p.add_argument('--timing', default='results/v0.2/batch_timing', help='folder with timing.csv and config.json')
+    p.add_argument('--outdir', default='results/v0.2/batch_timing/figures')
     args = p.parse_args()
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
 
-    config = json.loads((Path(args.b1) / 'config.json').read_text())
-    M, t = totals(Path(args.b1) / 'b1.csv')
+    config = json.loads((Path(args.timing) / 'config.json').read_text())
+    M, t = totals(Path(args.timing) / 'timing.csv')
 
     plot_step_time(M, t, outdir)
     plot_speedup(M, t, outdir)

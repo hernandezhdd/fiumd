@@ -25,8 +25,8 @@ import numpy as np
 from matplotlib.lines import Line2D
 from scipy.stats import gamma as gamma_dist
 
-# Same style as the A2 figures
-from fig_a2_paper import MM, SPECIES, TEXT, WIDTH, axes_style, save
+# Same style as the batch agreement figures
+from fig_batch_agreement import MM, SPECIES, TEXT, WIDTH, axes_style, save
 
 # Order of the first axis of obs.npy: label, colour, line style, marker
 ENGINES = {'fiumd':   ('FiuMD',   '#2a78d6', '-',         'o'),

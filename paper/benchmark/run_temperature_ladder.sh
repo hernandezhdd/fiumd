@@ -1,17 +1,17 @@
 #!/bin/bash
-# A3, temperature ladder. One engine per call, same protocol for the three:
+# Temperature ladder. One engine per call, same protocol for the three:
 #
-#   bash benchmark/run_ladder.sh fiumd       CG model, mixed batches in FiuMD
-#   bash benchmark/run_ladder.sh torchmd     CG model, one batch per protein in TorchMD
-#   bash benchmark/run_ladder.sh amaro       AMARO, mixed batches in FiuMD
-#   bash benchmark/run_ladder.sh amaro_ref   AMARO, one batch per protein in FiuMD (its reference)
+#   bash benchmark/run_temperature_ladder.sh fiumd       CG model, mixed batches in FiuMD
+#   bash benchmark/run_temperature_ladder.sh torchmd     CG model, one batch per protein in TorchMD
+#   bash benchmark/run_temperature_ladder.sh amaro       AMARO, mixed batches in FiuMD
+#   bash benchmark/run_temperature_ladder.sh amaro_ref   AMARO, one batch per protein in FiuMD (its reference)
 #
 # Latin square of 4 runs, 8 replicas per protein: every run holds the four temperatures at once,
 # one per protein. Run i uses seed i, so fiumd and torchmd start from the same initial state.
-# Writes <OUT>/<engine>/a3/run_<i>, and <OUT>/amaro/a3/ref_<protein>_T<T> for amaro_ref.
+# Writes <OUT>/<engine>/temperature_ladder/run_<i>, and <OUT>/amaro/temperature_ladder/ref_<protein>_T<T> for amaro_ref.
 # Relaunch it to continue: finished runs are skipped and interrupted ones resumed.
 #
-#   nohup conda run -n fiumd --no-capture-output bash benchmark/run_ladder.sh fiumd >> logs/a3_fiumd.log 2>&1 &
+#   nohup conda run -n fiumd --no-capture-output bash benchmark/run_temperature_ladder.sh fiumd >> logs/ladder_fiumd.log 2>&1 &
 #
 # CHECK=1 makes a smoke test (1 replica, 4 steps) in results/v0.2_check.
 cd "$(dirname "$0")/.."
@@ -34,7 +34,7 @@ if [ -n "$CHECK" ]; then
     OUT=${OUT}_check
     params="$params --steps 4 --stride 2"   # the last value of an argument wins
 fi
-outdir=$OUT/$engine/a3
+outdir=$OUT/$engine/temperature_ladder
 failed=0
 
 # run <run_id> <seed> <composition> <temps>

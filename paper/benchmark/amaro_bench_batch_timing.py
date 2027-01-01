@@ -1,6 +1,6 @@
 """GPU wall-time, speedup, VRAM, and cuda.Event breakdown for AMARO v1 in FiuMD.
 
-Mirrors paper/benchmark/bench_heterogeneous_ensemble.py (Fig. 7) for NNP-only
+Mirrors paper/benchmark/bench_batch_timing.py (Fig. 7) for NNP-only
 all-heavy-atom ("noh") AMARO v1 TensorNet simulations (force_terms=[], box=None,
 zero classical pairs), and adds a separate torch.cuda.Event profiling pass
 splitting each MD step into NNP forward+backward, Velocity Verlet updates, and
@@ -449,7 +449,7 @@ def main():
             if device.type == "cuda":
                 torch.cuda.empty_cache()
 
-        pd.DataFrame(rows).to_csv(outdir / "amaro_b1.csv", index=False)
+        pd.DataFrame(rows).to_csv(outdir / "amaro_timing.csv", index=False)
 
     df = pd.DataFrame(rows)
     print_summary(df)

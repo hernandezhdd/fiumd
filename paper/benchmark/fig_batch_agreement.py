@@ -1,5 +1,5 @@
 '''
-Paper figures of task A2 (heterogeneous batch vs isolated systems), one figure per file.
+Paper figures of the batch agreement tests (heterogeneous batch vs isolated systems), one figure per file.
 
   forces_<box set>_<term>   relative force error per system, one column per comparison
   energy_<box set>_<term>   the same for the potential energy of each system
@@ -13,7 +13,7 @@ and figures that put several box sets or engines on the same axes:
   nve_species_time          worst system of each species against simulated time
   nve_final                 displacement of every system at the last step
 
-Reads fuerzas_<box set>.npz and nve_<box set>.npz written by the A2 tests.
+Reads fuerzas_<box set>.npz and nve_<box set>.npz written by test_batch_forces.py and test_batch_trajectories.py.
 '''
 import argparse
 import json
@@ -408,9 +408,9 @@ def plot_nve(npz_path, engine, top, outdir):
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--fuerzas', default='results/v0.2/a2_forces', help='folder with fuerzas_<box set>.npz')
-    p.add_argument('--nve', default='results/v0.2/a2_nve', help='folder with nve_<box set>.npz')
-    p.add_argument('--outdir', default='results/v0.2/a2_figures')
+    p.add_argument('--fuerzas', default='results/v0.2/batch_forces', help='folder with fuerzas_<box set>.npz')
+    p.add_argument('--nve', default='results/v0.2/batch_trajectories', help='folder with nve_<box set>.npz')
+    p.add_argument('--outdir', default='results/v0.2/figures/batch_agreement')
     args = p.parse_args()
 
     outdir = Path(args.outdir)

@@ -286,7 +286,7 @@ if __name__ == '__main__':
     p.add_argument('--precision', choices=list(PRECISIONS), default='float64')
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--datos_dir', default=str(REPO_ROOT / 'datos'))
-    p.add_argument('--outdir', default=str(REPO_ROOT / 'results' / 'v0.2' / 'a2_nve'))
+    p.add_argument('--outdir', default=str(REPO_ROOT / 'results' / 'v0.2' / 'batch_trajectories'))
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     args = p.parse_args()
     set_numerics(deterministic=True)

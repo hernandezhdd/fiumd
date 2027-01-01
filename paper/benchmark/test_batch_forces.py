@@ -1,5 +1,5 @@
 '''
-A2: the systems of a mixed FiuMD ensemble do not see each other.
+The systems of a mixed FiuMD ensemble do not see each other.
 
 Forces of every system in the mixed batch against the same system alone, in FiuMD
 and in TorchMD (B=1), with priors only and with priors + NNP. Also a random
@@ -27,7 +27,9 @@ BOXES = {
     'tight': {'cln': 25, 'trp': 26, 'bbl': 28, 'lambda': 30},
 }
 
-# Relative force error of the worst system, report targets
+#Relative error of the worst system, forces and energies (_E).
+# float32 energies: rounding of the sum over pairs, bounded by n*u = 1.8e-4 for lambda (3081 pairs)
+
 TARGETS = {'float64': {'priors': 1e-14, 'nnp': 1e-12, 'priors_E': 1e-14, 'nnp_E': 1e-12},
            'float32': {'priors': 1e-6, 'nnp': 1e-5, 'priors_E': 2e-5, 'nnp_E': 2e-5}}
 # The limit is max(target, NOISE_FACTOR * repeat): below the repeat noise nothing can be told apart
@@ -280,7 +282,7 @@ if __name__ == '__main__':
     p.add_argument('--precision', choices=list(PRECISIONS), default='float64')
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--datos_dir', default=str(REPO_ROOT / 'datos'))
-    p.add_argument('--outdir', default=str(REPO_ROOT / 'results' / 'v0.2' / 'a2_forces'))
+    p.add_argument('--outdir', default=str(REPO_ROOT / 'results' / 'v0.2' / 'batch_forces'))
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     args = p.parse_args()
     set_numerics(deterministic=True)

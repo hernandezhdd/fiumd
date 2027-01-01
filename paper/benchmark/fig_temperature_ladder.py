@@ -1,29 +1,29 @@
 '''
-Paper figures of task A3 (temperature ladder): FiuMD, TorchMD and AMARO. One figure per file,
+Paper figures of the temperature ladder: FiuMD, TorchMD and AMARO. One figure per file,
 one panel per protein, target temperature on the x axis.
 
-  a3_mean_T         <T> minus the target temperature (has to be zero)
-  a3_sigma          std of T over the canonical value T sqrt(2/3N) (has to be one)
-  a3_distribution   density of T / T_target against the canonical Gamma(3N/2), the four T pooled
-  a3_epot           mean potential energy (CG model only: the AMARO energy has another zero)
-  a3_rmsd           mean C-alpha RMSD to the experimental structure
-  a3_angles         frames with a CA-CA-CA angle above 170 degrees (CG model only)
+  ladder_mean_T         <T> minus the target temperature (has to be zero)
+  ladder_sigma          std of T over the canonical value T sqrt(2/3N) (has to be one)
+  ladder_distribution   density of T / T_target against the canonical Gamma(3N/2), the four T pooled
+  ladder_epot           mean potential energy (CG model only: the AMARO energy has another zero)
+  ladder_rmsd           mean C-alpha RMSD to the experimental structure
+  ladder_angles         frames with a CA-CA-CA angle above 170 degrees (CG model only)
 
-Also writes a3_ladder.csv, one row per (protein, target T, engine).
+Also writes ladder.csv, one row per (protein, target T, engine).
 
-Reads what run_ladder.sh leaves in results/v0.2; the engines that are missing are skipped:
+Reads what run_temperature_ladder.sh leaves in results/v0.2; the engines that are missing are skipped:
 
-  fiumd/a3/run_{1..4}      CG model, mixed batches in FiuMD
-  torchmd/a3/run_{1..4}    CG model, one batch per protein in TorchMD
-  amaro/a3/run_{1..4}      AMARO, mixed batches in FiuMD
-  amaro/a3/ref_*           AMARO, one batch per protein in FiuMD
+  fiumd/temperature_ladder/run_{1..4}      CG model, mixed batches in FiuMD
+  torchmd/temperature_ladder/run_{1..4}    CG model, one batch per protein in TorchMD
+  amaro/temperature_ladder/run_{1..4}      AMARO, mixed batches in FiuMD
+  amaro/temperature_ladder/ref_*           AMARO, one batch per protein in FiuMD
 
 FiuMD against TorchMD compares engines; AMARO mixed against AMARO per protein compares batches.
 The CG model and AMARO share only T: do not compare their Epot or RMSD. The trajectories are not
 paired: what is compared are averages, each with its own error.
 
-    python benchmark/fig_a3_paper.py
-    python benchmark/fig_a3_paper.py --engines fiumd torchmd --discard_ps 100
+    python benchmark/fig_temperature_ladder.py
+    python benchmark/fig_temperature_ladder.py --engines fiumd torchmd --discard_ps 100
 '''
 import argparse
 import csv
@@ -35,7 +35,7 @@ import torch
 from matplotlib.lines import Line2D
 from scipy.stats import gamma as gamma_dist, kstest
 
-# Same style as the A2 and temperature-spike figures
+# Same style as the batch agreement and temperature-spike figures
 from fig_batch_agreement import MM, SPECIES, TEXT, WIDTH, axes_style, save
 from fig_temperature_spikes import ENGINES as CG_ENGINES, GAP_PS, QUANTILE, find_spikes
 from fig_sistemas_multiples import REFERENCIAS, REPO_ROOT, leer_corrida, referencia_ca, rmsd
@@ -52,7 +52,7 @@ REFERENCE = {'fiumd': 'torchmd', 'amaro': 'amaro_ref'}
 ANGLE_DEG = 170.0
 N_BOOT = 2000
 # Error of <T>: plateau of the block curve over these block lengths (ps), each has to leave at
-# least MIN_BLOCKS blocks. BLOCK_CURVE_PS are the lengths drawn in a3_block_sem
+# least MIN_BLOCKS blocks. BLOCK_CURVE_PS are the lengths drawn in ladder_block_sem
 PLATEAU_PS = (10.0, 25.0, 50.0)
 MIN_BLOCKS = 10
 BLOCK_CURVE_PS = (0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0)
@@ -93,9 +93,9 @@ def load(base, device, engines, discard_ps, discard_ps_amaro):
         folder, pattern = ('amaro', 'ref_*') if engine == 'amaro_ref' else (engine, 'run_*')
         amaro = folder == 'amaro'
         discard = discard_ps_amaro if amaro else discard_ps
-        for run_dir in sorted((Path(base) / folder / 'a3').glob(pattern)):
+        for run_dir in sorted((Path(base) / folder / 'temperature_ladder').glob(pattern)):
             if not (run_dir / 'COMPLETED').exists():
-                print(f'skipping {folder}/a3/{run_dir.name}: no COMPLETED file')
+                print(f'skipping {folder}/temperature_ladder/{run_dir.name}: no COMPLETED file')
                 continue
             cfg, trajs = leer_corrida(run_dir)
             if cfg['engine'] != folder:
@@ -128,6 +128,8 @@ def block_sem(x, frame_ps, block_ps):
     '''
     per_block = max(1, int(round(block_ps / frame_ps)))
     nblocks = x.shape[0] // per_block
+    if nblocks == 0:
+        return np.nan, 0
     blocks = x[:nblocks * per_block].reshape(nblocks, per_block, -1).mean(1).ravel()
     return blocks.std(ddof=1) / np.sqrt(blocks.size), blocks.size
 
@@ -326,13 +328,13 @@ def plot_distribution(groups, outdir):
     axes.flat[0].legend(handles=[Line2D([], [], color=c, ls=ls, lw=1.2, label=l)
                                  for e, (l, c, ls, _) in ENGINES.items() if any(e == ee for _, _, ee in groups)]
                         + [Line2D([], [], color=TEXT, lw=1.0, ls=':', label='canonical')], loc='upper right')
-    save(fig, outdir, 'a3_distribution')
+    save(fig, outdir, 'ladder_distribution')
 
 
 def plot_block_curve(groups, outdir):
     '''
     SEM of <T> against block length, over the SEM with one frame per block, one line per
-    (target T, engine). The error of a3_mean_T is the largest value over PLATEAU_PS (shaded):
+    (target T, engine). The error of ladder_mean_T is the largest value over PLATEAU_PS (shaded):
     a curve still rising there would mean blocks too short for the correlation time
     '''
     species = [k for k in SPECIES if any(kk == k for kk, _, _ in groups)]
@@ -358,15 +360,15 @@ def plot_block_curve(groups, outdir):
     for ax in axes[:, 0]:
         ax.set_ylabel(r'SEM$(\langle T\rangle)$ / SEM$_{\mathrm{frame}}$')
     axes.flat[0].legend(handles=engine_handles(groups), ncol=2, loc='lower right')
-    save(fig, outdir, 'a3_block_sem')
+    save(fig, outdir, 'ladder_block_sem')
 
 
 if __name__ == '__main__':
     base = REPO_ROOT / 'results' / 'v0.2'
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--base', default=str(base), help='folder with <engine>/a3')
+    p.add_argument('--base', default=str(base), help='folder with <engine>/temperature_ladder')
     p.add_argument('--engines', nargs='+', choices=list(ENGINES), default=list(ENGINES))
-    p.add_argument('--outdir', default=str(base / 'figures' / 'a3'))
+    p.add_argument('--outdir', default=str(base / 'figures' / 'temperature_ladder'))
     p.add_argument('--discard_ps', type=float, default=100.0, help='equilibration that is not analysed')
     p.add_argument('--discard_ps_amaro', type=float, default=50.0, help='same, for the AMARO runs')
     p.add_argument('--plateau_ps', type=float, nargs='+', default=list(PLATEAU_PS),
@@ -378,23 +380,23 @@ if __name__ == '__main__':
     outdir.mkdir(parents=True, exist_ok=True)
     groups = analyse(load(args.base, args.device, args.engines, args.discard_ps, args.discard_ps_amaro), args.plateau_ps, np.random.default_rng(0))
 
-    plot_against_T(groups, 'mean_T', r'$\langle T \rangle - T_{target}$ (K)', outdir, 'a3_mean_T',
+    plot_against_T(groups, 'mean_T', r'$\langle T \rangle - T_{target}$ (K)', outdir, 'ladder_mean_T',
                    reference=0.0, symmetric=True)
-    plot_against_T(groups, 'sigma', r'$\sigma_T\,/\,\sigma_T^{canonical}$', outdir, 'a3_sigma', reference=1.0)
+    plot_against_T(groups, 'sigma', r'$\sigma_T\,/\,\sigma_T^{canonical}$', outdir, 'ladder_sigma', reference=1.0)
     plot_distribution(groups, outdir)
     plot_block_curve(groups, outdir)
-    plot_against_T(groups, 'epot', 'Mean potential energy (kcal/mol)', outdir, 'a3_epot',
+    plot_against_T(groups, 'epot', 'Mean potential energy (kcal/mol)', outdir, 'ladder_epot',
                    engines=tuple(CG_ENGINES))
-    plot_against_T(groups, 'rmsd_mean', r'Mean C$\alpha$ RMSD (Å)', outdir, 'a3_rmsd')
-    plot_against_T(groups, 'angles', f'Frames with angle > {ANGLE_DEG:g}° (%)', outdir, 'a3_angles',
+    plot_against_T(groups, 'rmsd_mean', r'Mean C$\alpha$ RMSD (Å)', outdir, 'ladder_rmsd')
+    plot_against_T(groups, 'angles', f'Frames with angle > {ANGLE_DEG:g}° (%)', outdir, 'ladder_angles',
                    engines=tuple(CG_ENGINES))
 
     rows = table(groups)
-    with open(outdir / 'a3_ladder.csv', 'w', newline='') as f:
+    with open(outdir / 'ladder.csv', 'w', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    print(outdir / 'a3_ladder.csv')
+    print(outdir / 'ladder.csv')
 
     print(f"\n{'protein':8s} {'T':>4s} {'engine':9s} {'rep':>4s} {'<T>-T':>7s} {'err':>5s} {'z':>6s} "
           f"{'sigma':>6s} {'no spk':>6s} {'spikes':>6s} {'max T':>6s} {'KS p':>6s} {'Epot':>9s} {'drift':>6s} {'err':>5s} {'RMSD':>6s} {'angle %':>8s}")
