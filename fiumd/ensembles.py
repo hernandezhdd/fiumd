@@ -5,6 +5,31 @@ import torch.nn as nn
 import fiumd.forces
 import fiumd.utils
 
+
+class NonFiniteStateError(RuntimeError):
+    """
+    Raised by ``Ensemble.check_finite()`` when one or more systems contain
+    ``NaN`` or ``inf`` values in positions, velocities, forces, or energy.
+
+    Attributes
+    ----------
+    system_indices : list[int]
+        Sorted indices of systems with non-finite state.
+    fields : dict[int, list[str]]
+        Mapping from each offending system index to the non-finite field names
+        (subset of ``("positions", "velocities", "forces", "energy")``).
+    """
+
+    def __init__(self, system_indices: list[int], fields: dict[int, list[str]]):
+        self.system_indices = sorted(int(i) for i in system_indices)
+        self.fields = {int(k): list(v) for k, v in fields.items()}
+        details = ", ".join(
+            f"system {idx} ({', '.join(self.fields[idx])})"
+            for idx in self.system_indices
+        )
+        super().__init__(f"Non-finite ensemble state detected in {details}.")
+
+
 class Ensemble(nn.Module):    
     """
     Batched molecular dynamics ensemble for simulating multiple molecular systems in parallel.
@@ -83,6 +108,8 @@ class Ensemble(nn.Module):
         Center of mass for each system, shape (nsystems, 3).
     centers_of_geom : torch.Tensor
         Center of geometry for each system, shape (nsystems, 3).
+    nnp_model : nn.Module or Force or None
+        The NNP model or prebuilt NNP ``Force`` attached to this ensemble, if any.
 
     Methods:
     --------
@@ -98,6 +125,10 @@ class Ensemble(nn.Module):
         Reduce a global tensor per system (e.g., torch.mean over atoms).
     compute_forces(inplace=True)
         Compute all force contributions and update energy/forces.
+    nonfinite_systems()
+        Return sorted indices of systems with NaN/inf in positions, velocities, forces, or energy.
+    check_finite()
+        Raise NonFiniteStateError if any system has NaN/inf state (for graceful shutdown).
     attrs_info() / methods_info()
         Print internal attributes (shapes, dtypes, devices) or public methods for quick inspection.
 
@@ -121,7 +152,8 @@ class Ensemble(nn.Module):
         self.systems = systems
         self.nsystems = len(systems)
         self.cutoffs = [getattr(s, "cutoff", None) for s in systems]
-        self.nnp_model = nnp_model
+        self._nnp_force_idx = None
+        self._nnp_wrapped = False
         self.nnp_embeddings = nnp_embeddings
         self.nnp_charges = nnp_charges
         self.nnp_spins = nnp_spins
@@ -218,7 +250,7 @@ class Ensemble(nn.Module):
             persistent=False,
         )
 
-        self.force_modules = nn.ModuleList(self._build_force_terms())
+        self.force_modules = nn.ModuleList(self._build_force_terms(nnp_model))
         self._check_cutoffs_vs_box()
 
     def _apply(self, fn, recurse=True):
@@ -311,6 +343,20 @@ class Ensemble(nn.Module):
                 f"molecule.",
                 stacklevel=3,
             )
+
+    @property
+    def nnp_model(self):
+        """
+        The NNP model or prebuilt NNP ``Force`` attached to this ensemble, or ``None``.
+
+        Exposed as a read-only property backed by ``force_modules`` so the NNP is
+        registered only once as a PyTorch submodule (avoiding duplicate entries in
+        ``state_dict()`` and duplicate ``_apply()`` traversals).
+        """
+        if self._nnp_force_idx is None:
+            return None
+        force_module = self.force_modules[self._nnp_force_idx]
+        return force_module.model if self._nnp_wrapped else force_module
 
     @property
     def centers_of_geom(self):
@@ -477,8 +523,10 @@ class Ensemble(nn.Module):
             dtype=self.dtype,
         )
 
-    def _build_force_terms(self):
+    def _build_force_terms(self, nnp_model=None):
         force_modules_list = []
+        self._nnp_force_idx = None
+        self._nnp_wrapped = False
 
         for force_name in self._force_terms:
             force_cls = fiumd.forces.Force.registry[force_name]
@@ -497,21 +545,23 @@ class Ensemble(nn.Module):
 
             force_modules_list.append(force_module)
 
-        if self.nnp_model is None:
+        if nnp_model is None:
             if self.nnp_charges is not None or self.nnp_spins is not None:
                 raise ValueError(
                     "nnp_charges/nnp_spins require nnp_model to be set to a TorchMD-Net model."
                 )
-        elif isinstance(self.nnp_model, fiumd.forces.Force):
+        elif isinstance(nnp_model, fiumd.forces.Force):
             if self.nnp_charges is not None or self.nnp_spins is not None:
                 raise ValueError(
                     "nnp_charges/nnp_spins apply only when nnp_model is a TorchMD-Net model; "
                     "for a prebuilt Force, pass them to TorchMDNetForce(charges=, spins=)."
                 )
 
-            force_module = self.nnp_model
+            force_module = nnp_model
             if isinstance(force_module, fiumd.forces.ExternalNNPForce):
                 force_module._bind(device=self.device, dtype=self.dtype)
+            self._nnp_force_idx = len(force_modules_list)
+            self._nnp_wrapped = False
             force_modules_list.append(force_module)
         else:
             if self.nnp_embeddings is None:
@@ -521,7 +571,7 @@ class Ensemble(nn.Module):
                     "fiumd.forces.ExternalNNPForce(model)."
                 )
             force_module = fiumd.forces.TorchMDNetForce(
-                model=self.nnp_model,
+                model=nnp_model,
                 embeddings=self.nnp_embeddings,
                 batch=self.atom_to_system,
                 dtype=self.dtype,
@@ -530,6 +580,8 @@ class Ensemble(nn.Module):
                 charges=self.nnp_charges,
                 spins=self.nnp_spins,
             )
+            self._nnp_force_idx = len(force_modules_list)
+            self._nnp_wrapped = True
             force_modules_list.append(force_module)
 
         return force_modules_list
@@ -744,6 +796,70 @@ class Ensemble(nn.Module):
         ]
         return torch.stack(result, dim=0)
         
+
+    def _nonfinite_fields(self) -> dict[int, list[str]]:
+        """
+        Return ``{sys_idx: [field_names...]}`` for every system with ``NaN``/``inf``
+        in ``positions``, ``velocities``, ``forces``, or ``energy`` (empty dict when
+        all tensors are finite).
+        """
+        # Single combined finite check on the healthy fast path (one device sync).
+        all_ok = (
+            torch.isfinite(self.positions).all()
+            & torch.isfinite(self.velocities).all()
+            & torch.isfinite(self.forces).all()
+            & torch.isfinite(self.energy).all()
+        )
+        if bool(all_ok):
+            return {}
+
+        fields_by_sys: dict[int, list[str]] = {}
+        for name, tensor in (
+            ("positions", self.positions),
+            ("velocities", self.velocities),
+            ("forces", self.forces),
+        ):
+            bad_atoms = ~torch.isfinite(tensor).all(dim=-1)
+            if bool(bad_atoms.any()):
+                bad_sys = torch.unique(self.atom_to_system[bad_atoms]).tolist()
+                for idx in bad_sys:
+                    fields_by_sys.setdefault(int(idx), []).append(name)
+
+        bad_energy = ~torch.isfinite(self.energy)
+        if bool(bad_energy.any()):
+            for idx in torch.nonzero(bad_energy, as_tuple=True)[0].tolist():
+                fields_by_sys.setdefault(int(idx), []).append("energy")
+
+        return {idx: fields_by_sys[idx] for idx in sorted(fields_by_sys)}
+
+    def nonfinite_systems(self) -> list[int]:
+        """
+        Return sorted indices of systems with non-finite (``NaN`` or ``inf``)
+        values in ``positions``, ``velocities``, ``forces``, or ``energy``.
+
+        Uses a single combined finite check on the fast path so periodic checks
+        inside an MD loop incur minimal overhead.
+        """
+        return list(self._nonfinite_fields().keys())
+
+    def check_finite(self) -> None:
+        """
+        Verify that ``positions``, ``velocities``, ``forces``, and ``energy``
+        are finite for every system; otherwise raise :class:`NonFiniteStateError`.
+
+        Designed for graceful MD shutdown::
+
+            try:
+                for step in range(n_steps):
+                    integrator()
+                    if step % 100 == 0:
+                        ensemble.check_finite()
+            except NonFiniteStateError as exc:
+                save_checkpoint(ensemble, bad_systems=exc.system_indices)
+        """
+        bad = self._nonfinite_fields()
+        if bad:
+            raise NonFiniteStateError(list(bad.keys()), bad)
 
     def attrs_info(self):
         fiumd.utils.attrs_info(self)
