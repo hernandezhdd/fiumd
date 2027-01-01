@@ -182,7 +182,7 @@ def run_box_set(box_set, commons, composition, pos, models, rng, device, dtype):
         rows.append((name, term_e, {i: rel_err_e(e[i], mixed_e[i]) for i in range(nsys) if i != moved}, False))
 
         # Must fail: the reference has another box, so the test has to see it
-        if box_set == 'tight' and term == 'nnp':
+        if box_set == 'tight' and term == 'nnp' and 'lambda' in composition:
             wrong, wrong_e = {}, {}
             for i, key in enumerate(composition):
                 if key == 'lambda':

@@ -36,8 +36,8 @@ from matplotlib.lines import Line2D
 from scipy.stats import gamma as gamma_dist, kstest
 
 # Same style as the A2 and temperature-spike figures
-from fig_a2_paper import MM, SPECIES, TEXT, WIDTH, axes_style, save
-from fig_temp_spikes_paper import ENGINES as CG_ENGINES, GAP_PS, QUANTILE, find_spikes
+from fig_batch_agreement import MM, SPECIES, TEXT, WIDTH, axes_style, save
+from fig_temperature_spikes import ENGINES as CG_ENGINES, GAP_PS, QUANTILE, find_spikes
 from fig_sistemas_multiples import REFERENCIAS, REPO_ROOT, leer_corrida, referencia_ca, rmsd
 
 HEIGHT = 115 * MM
